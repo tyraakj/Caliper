@@ -1,0 +1,305 @@
+{
+  "timestamp": "2026-12-11T11:30:06.1560527Z",
+  "workload": {
+    "providers": [
+      "gemini",
+      "cerebras"
+    ],
+    "prompt": "Explain how a bounded worker pool handles backpressure.",
+    "max_tokens": 128,
+    "requests": 3,
+    "concurrency": [
+      1,
+      2
+    ],
+    "timeout": "1m0s",
+    "warmup": 1,
+    "runs": 1
+  },
+  "interrupted": false,
+  "runs": [
+    {
+      "run": 1,
+      "provider": "Gemini",
+      "model": "gemini-3.5-flash-lite",
+      "protocol": "Gemini generateContent SSE",
+      "summaries": [
+        {
+          "PhaseName": "Concurrency: 1",
+          "Concurrency": 1,
+          "PeakInFlight": 1,
+          "Duration": 3438830200,
+          "TotalRequests": 3,
+          "Attempted": 3,
+          "Successful": 3,
+          "Failed": 0,
+          "Skipped": 0,
+          "SuccessRate": 1,
+          "RequestThroughput": 0.8723896864695442,
+          "HasRequestThroughput": true,
+          "TTFT": {
+            "HasStats": true,
+            "SampleCount": 3,
+            "Min": 729722100,
+            "Average": 829071300,
+            "P50": 764813700,
+            "P95": 992678100,
+            "P99": 992678100,
+            "Max": 992678100
+          },
+          "EndToEnd": {
+            "HasStats": true,
+            "SampleCount": 3,
+            "Min": 1028855300,
+            "Average": 1146276733,
+            "P50": 1048635200,
+            "P95": 1361339700,
+            "P99": 1361339700,
+            "Max": 1361339700
+          },
+          "ITLAvailable": false,
+          "HasUsage": true,
+          "UsageCount": 3,
+          "TotalCompletionTokens": 372,
+          "AvgCompletionTokens": 124,
+          "CompletionTokenThroughput": 108.17632112222348,
+          "HasCompletionTokenThroughput": true,
+          "Errors": null
+        },
+        {
+          "PhaseName": "Concurrency: 2",
+          "Concurrency": 2,
+          "PeakInFlight": 2,
+          "Duration": 2916593000,
+          "TotalRequests": 3,
+          "Attempted": 3,
+          "Successful": 3,
+          "Failed": 0,
+          "Skipped": 0,
+          "SuccessRate": 1,
+          "RequestThroughput": 1.028597408003105,
+          "HasRequestThroughput": true,
+          "TTFT": {
+            "HasStats": true,
+            "SampleCount": 3,
+            "Min": 933916400,
+            "Average": 1364695666,
+            "P50": 1210476600,
+            "P95": 1949694000,
+            "P99": 1949694000,
+            "Max": 1949694000
+          },
+          "EndToEnd": {
+            "HasStats": true,
+            "SampleCount": 3,
+            "Min": 1219177700,
+            "Average": 1757436400,
+            "P50": 1697415300,
+            "P95": 2355716200,
+            "P99": 2355716200,
+            "Max": 2355716200
+          },
+          "ITLAvailable": false,
+          "HasUsage": true,
+          "UsageCount": 3,
+          "TotalCompletionTokens": 372,
+          "AvgCompletionTokens": 124,
+          "CompletionTokenThroughput": 127.54607859238503,
+          "HasCompletionTokenThroughput": true,
+          "Errors": null
+        }
+      ],
+      "results": [
+        {
+          "phase": "Concurrency: 1",
+          "concurrency": 1,
+          "ttft_ms": 764.8137,
+          "latency_ms": 1028.8553,
+          "completion_tokens": 124,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 1",
+          "concurrency": 1,
+          "ttft_ms": 992.6781,
+          "latency_ms": 1361.3397,
+          "completion_tokens": 124,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 1",
+          "concurrency": 1,
+          "ttft_ms": 729.7221,
+          "latency_ms": 1048.6352,
+          "completion_tokens": 124,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 2",
+          "concurrency": 2,
+          "ttft_ms": 933.9164,
+          "latency_ms": 1219.1777,
+          "completion_tokens": 124,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 2",
+          "concurrency": 2,
+          "ttft_ms": 1949.694,
+          "latency_ms": 2355.7162,
+          "completion_tokens": 124,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 2",
+          "concurrency": 2,
+          "ttft_ms": 1210.4766,
+          "latency_ms": 1697.4153,
+          "completion_tokens": 124,
+          "has_completion_tokens": true
+        }
+      ]
+    },
+    {
+      "run": 1,
+      "provider": "Cerebras",
+      "model": "gpt-oss-120b",
+      "protocol": "OpenAI-compatible Chat Completions",
+      "summaries": [
+        {
+          "PhaseName": "Concurrency: 1",
+          "Concurrency": 1,
+          "PeakInFlight": 1,
+          "Duration": 1511027700,
+          "TotalRequests": 3,
+          "Attempted": 3,
+          "Successful": 3,
+          "Failed": 0,
+          "Skipped": 0,
+          "SuccessRate": 1,
+          "RequestThroughput": 1.9854037090120848,
+          "HasRequestThroughput": true,
+          "TTFT": {
+            "HasStats": true,
+            "SampleCount": 3,
+            "Min": 432555700,
+            "Average": 484026866,
+            "P50": 493910400,
+            "P95": 525614500,
+            "P99": 525614500,
+            "Max": 525614500
+          },
+          "EndToEnd": {
+            "HasStats": true,
+            "SampleCount": 3,
+            "Min": 491502800,
+            "Average": 503675900,
+            "P50": 493910400,
+            "P95": 525614500,
+            "P99": 525614500,
+            "Max": 525614500
+          },
+          "ITLAvailable": false,
+          "HasUsage": true,
+          "UsageCount": 3,
+          "TotalCompletionTokens": 384,
+          "AvgCompletionTokens": 128,
+          "CompletionTokenThroughput": 254.13167475354686,
+          "HasCompletionTokenThroughput": true,
+          "Errors": null
+        },
+        {
+          "PhaseName": "Concurrency: 2",
+          "Concurrency": 2,
+          "PeakInFlight": 2,
+          "Duration": 756331500,
+          "TotalRequests": 3,
+          "Attempted": 3,
+          "Successful": 1,
+          "Failed": 2,
+          "Skipped": 0,
+          "SuccessRate": 0.3333333333333333,
+          "RequestThroughput": 1.3221715610152425,
+          "HasRequestThroughput": true,
+          "TTFT": {
+            "HasStats": true,
+            "SampleCount": 1,
+            "Min": 446965800,
+            "Average": 446965800,
+            "P50": 446965800,
+            "P95": 446965800,
+            "P99": 446965800,
+            "Max": 446965800
+          },
+          "EndToEnd": {
+            "HasStats": true,
+            "SampleCount": 1,
+            "Min": 514131900,
+            "Average": 514131900,
+            "P50": 514131900,
+            "P95": 514131900,
+            "P99": 514131900,
+            "Max": 514131900
+          },
+          "ITLAvailable": false,
+          "HasUsage": true,
+          "UsageCount": 1,
+          "TotalCompletionTokens": 128,
+          "AvgCompletionTokens": 128,
+          "CompletionTokenThroughput": 169.23795980995104,
+          "HasCompletionTokenThroughput": true,
+          "Errors": [
+            "HTTP 429: Requests per minute limit exceeded - too many requests sent.",
+            "HTTP 429: Requests per minute limit exceeded - too many requests sent."
+          ]
+        }
+      ],
+      "results": [
+        {
+          "phase": "Concurrency: 1",
+          "concurrency": 1,
+          "ttft_ms": 493.9104,
+          "latency_ms": 493.9104,
+          "completion_tokens": 128,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 1",
+          "concurrency": 1,
+          "ttft_ms": 432.5557,
+          "latency_ms": 491.5028,
+          "completion_tokens": 128,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 1",
+          "concurrency": 1,
+          "ttft_ms": 525.6145,
+          "latency_ms": 525.6145,
+          "completion_tokens": 128,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 2",
+          "concurrency": 2,
+          "has_completion_tokens": false,
+          "error": "HTTP 429: Requests per minute limit exceeded - too many requests sent."
+        },
+        {
+          "phase": "Concurrency: 2",
+          "concurrency": 2,
+          "ttft_ms": 446.9658,
+          "latency_ms": 514.1319,
+          "completion_tokens": 128,
+          "has_completion_tokens": true
+        },
+        {
+          "phase": "Concurrency: 2",
+          "concurrency": 2,
+          "has_completion_tokens": false,
+          "error": "HTTP 429: Requests per minute limit exceeded - too many requests sent."
+        }
+      ]
+    }
+  ]
+}
