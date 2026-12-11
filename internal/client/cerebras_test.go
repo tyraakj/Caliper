@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -192,5 +193,64 @@ func TestCompleteStreamEnforcesTimeout(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected timeout error, got nil")
+	}
+}
+
+func TestParseRetryAfterAndHTTPError(t *testing.T) {
+	now := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+
+	if d, ok := ParseRetryAfter("12", now); !ok || d != 12*time.Second {
+		t.Fatalf("ParseRetryAfter(\"12\") = (%v, %v), want (12s, true)", d, ok)
+	}
+	if d, ok := ParseRetryAfter(" 0 ", now); !ok || d != 0 {
+		t.Fatalf("ParseRetryAfter(\"0\") = (%v, %v), want (0s, true)", d, ok)
+	}
+	future := now.Add(15 * time.Second).Format(http.TimeFormat)
+	if d, ok := ParseRetryAfter(future, now); !ok || d != 15*time.Second {
+		t.Fatalf("ParseRetryAfter(HTTP-date future) = (%v, %v), want (15s, true)", d, ok)
+	}
+	past := now.Add(-10 * time.Second).Format(http.TimeFormat)
+	if d, ok := ParseRetryAfter(past, now); !ok || d != 0 {
+		t.Fatalf("ParseRetryAfter(HTTP-date past) = (%v, %v), want (0s, true)", d, ok)
+	}
+	for _, invalid := range []string{"", "   ", "-5", "not-a-date"} {
+		if _, ok := ParseRetryAfter(invalid, now); ok {
+			t.Fatalf("ParseRetryAfter(%q) expected ok=false", invalid)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "4")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"slow down"}}`)
+	}))
+	defer srv.Close()
+
+	c, err := NewCerebrasClient("secret-key", 5*time.Second, WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatalf("NewCerebrasClient: %v", err)
+	}
+
+	_, err = c.CompleteStream(context.Background(), ChatRequest{
+		Model:               "llama3.1-8b",
+		Prompt:              "hello",
+		MaxCompletionTokens: 64,
+	})
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("expected *HTTPError, got %T (%v)", err, err)
+	}
+	if httpErr.HTTPStatusCode() != http.StatusTooManyRequests || !httpErr.Retryable() {
+		t.Fatalf("httpErr = %+v, want 429 retryable", httpErr)
+	}
+	if delay, ok := httpErr.RetryDelay(); !ok || delay != 4*time.Second {
+		t.Fatalf("RetryDelay() = (%v, %v), want (4s, true)", delay, ok)
+	}
+
+	if (&HTTPError{StatusCode: http.StatusBadRequest, Message: "bad"}).Retryable() {
+		t.Fatal("expected HTTP 400 to be non-retryable")
+	}
+	if !(&HTTPError{StatusCode: http.StatusServiceUnavailable, Message: "unavailable"}).Retryable() {
+		t.Fatal("expected HTTP 503 to be retryable")
 	}
 }

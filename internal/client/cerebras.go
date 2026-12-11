@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -162,7 +163,7 @@ func (c *CerebrasClient) CompleteStream(ctx context.Context, req ChatRequest) (s
 	defer resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return streaming.Result{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, ReadAPIError(resp.Body))
+		return streaming.Result{}, NewHTTPError(resp)
 	}
 
 	return streaming.ParseSSE(reqCtx, resp.Body, start)
@@ -196,4 +197,80 @@ func ReadAPIError(body io.Reader) string {
 		}
 	}
 	return trimmed
+}
+
+// HTTPError represents a non-2xx HTTP response with retryability metadata and optional Retry-After hint.
+type HTTPError struct {
+	StatusCode    int
+	Message       string
+	RetryAfter    time.Duration
+	RetryAfterSet bool
+}
+
+// Error returns the formatted HTTP status and provider error message.
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+// HTTPStatusCode returns the response's HTTP status code.
+func (e *HTTPError) HTTPStatusCode() int {
+	return e.StatusCode
+}
+
+// Retryable reports whether the HTTP status code represents a transient condition (429 or 5xx).
+func (e *HTTPError) Retryable() bool {
+	return e.StatusCode == http.StatusTooManyRequests || (e.StatusCode >= http.StatusInternalServerError && e.StatusCode <= 599)
+}
+
+// RetryDelay returns the parsed Retry-After duration if present on the response.
+func (e *HTTPError) RetryDelay() (time.Duration, bool) {
+	return e.RetryAfter, e.RetryAfterSet
+}
+
+// NewHTTPError constructs a structured HTTPError from a non-2xx HTTP response.
+func NewHTTPError(resp *http.Response) *HTTPError {
+	retryAfter, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+	return &HTTPError{
+		StatusCode:    resp.StatusCode,
+		Message:       ReadAPIError(resp.Body),
+		RetryAfter:    retryAfter,
+		RetryAfterSet: ok,
+	}
+}
+
+// ParseRetryAfter parses an HTTP Retry-After header (non-negative seconds or HTTP-date).
+func ParseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0, false
+	}
+
+	if isAllDigits(trimmed) {
+		secs, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+
+	if t, err := http.ParseTime(trimmed); err == nil {
+		d := t.Sub(now)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
