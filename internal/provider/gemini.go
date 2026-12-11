@@ -169,7 +169,7 @@ func (p *GeminiProvider) StreamCompletion(ctx context.Context, req CompletionReq
 	defer resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return CompletionResult{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, client.ReadAPIError(resp.Body))
+		return CompletionResult{}, client.NewHTTPError(resp)
 	}
 
 	var result CompletionResult
@@ -241,7 +241,7 @@ func (p *GeminiProvider) StreamCompletion(ctx context.Context, req CompletionReq
 		return CompletionResult{}, errors.New("stream completed with no generated text")
 	}
 	if result.FinishReason == "" {
-		return CompletionResult{}, errors.New("stream interrupted before finishReason")
+		return CompletionResult{}, streaming.WrapInterruptedStream("stream interrupted before finishReason", nil)
 	}
 
 	result.Latency = time.Since(start)

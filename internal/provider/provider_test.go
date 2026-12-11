@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"caliper/internal/client"
+	"caliper/internal/streaming"
 )
 
 func TestCerebrasProviderImplementsInterface(t *testing.T) {
@@ -199,6 +201,28 @@ func TestGeminiProviderErrorsAndNoRetries(t *testing.T) {
 		}
 	})
 
+	t.Run("HTTP 429 exposes HTTPError and Retry-After", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "7")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":429,"message":"quota exceeded"}}`)
+		}))
+		defer srv.Close()
+
+		p, _ := NewGeminiProvider("g-key", 5*time.Second, WithGeminiBaseURL(srv.URL))
+		_, err := p.StreamCompletion(context.Background(), CompletionRequest{Model: "gemini-3.8-flash", Prompt: "hi", MaxCompletionTokens: 16})
+		var httpErr *client.HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Fatalf("expected *client.HTTPError, got %T (%v)", err, err)
+		}
+		if !httpErr.Retryable() || httpErr.HTTPStatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("httpErr = %+v, want retryable 429", httpErr)
+		}
+		if d, ok := httpErr.RetryDelay(); !ok || d != 7*time.Second {
+			t.Fatalf("RetryDelay = (%v, %v), want (7s, true)", d, ok)
+		}
+	})
+
 	t.Run("mid-stream SSE error", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -224,6 +248,9 @@ func TestGeminiProviderErrorsAndNoRetries(t *testing.T) {
 		_, err := p.StreamCompletion(context.Background(), CompletionRequest{Model: "gemini-3.8-flash", Prompt: "hi", MaxCompletionTokens: 16})
 		if err == nil || !strings.Contains(err.Error(), "finishReason") {
 			t.Fatalf("expected missing finishReason error, got %v", err)
+		}
+		if !errors.Is(err, streaming.ErrInterruptedStream) {
+			t.Fatalf("expected ErrInterruptedStream wrapping, got %v", err)
 		}
 	})
 
