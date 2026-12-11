@@ -64,8 +64,11 @@ go build -o caliper.exe ./cmd/caliper
 # Open-loop fixed-rate scheduling
 .\caliper.exe run --provider gemini --mode open-loop --target-rps 1 --duration 10s --max-inflight 3 --queue-size 5 --max-tokens 128
 
-# Side-by-side comparison with JSON export
+# Side-by-side comparison with JSON export (zero-retry baseline)
 .\caliper.exe compare --providers gemini,cerebras --concurrency 1,2 --requests 3 --max-tokens 128 --warmup 1 --runs 1 --output compare-results.json
+
+# High-volume comparison with extended per-attempt timeout and opt-in retries
+.\caliper.exe compare --providers gemini,cerebras --concurrency 1,2 --requests 200 --timeout 2m --retries 6 --retry-max-backoff 60s --warmup 1 --runs 1 --output compare-200-results.json
 ```
 
 ## What Caliper measures
@@ -80,6 +83,7 @@ go build -o caliper.exe ./cmd/caliper
 | Peak in-flight requests | Maximum number of requests executing simultaneously. |
 | Latency percentiles | Min, average, p50, p95, p99, and maximum latency across successful samples. |
 | Token usage | Completion-token usage and usage coverage reported by the provider. |
+| Retry & throttling telemetry *(`--retries` > 0)* | First-attempt success rate, retry count, HTTP `429` rate-limit hits, and total backoff wait reported separately from final-attempt streaming TTFT/E2E latency. |
 | Generator health *(open-loop)* | Scheduled arrivals, enqueued/dispatched/dropped/cancelled-queued counts, achieved dispatch RPS, scheduler lag, average queue wait, and max queue depth. |
 
 ### Understanding latency percentiles
@@ -242,16 +246,95 @@ These failures are included in the benchmark results rather than being silently 
 
 </details>
 
+### Scaled 200-request comparison (with retries & 2m timeout)
+
+To measure larger sample sizes across provider rate limits without failing on initial `HTTP 429` bursts, we added opt-in retries (`--retries`) with `Retry-After` / exponential backoff and ran `200` requests per concurrency phase across both providers (raw data: [compare-200-results.json](compare-200-results.json)).
+
+```powershell
+.\caliper.exe compare --providers gemini,cerebras --concurrency 1,2 --requests 200 --timeout 2m --retries 6 --retry-max-backoff 60s --warmup 1 --runs 1 --output compare-200-results.json
+```
+
+#### Configuration (`200`-request run)
+
+| Parameter | Value |
+|---|---|
+| Timestamp (UTC) | `2026-12-11T17:39:02Z` |
+| Total elapsed runtime | `2h 16m 41s` |
+| Gemini target | `gemini-3.5-flash-lite` (`Gemini generateContent SSE`) |
+| Cerebras target | `gpt-oss-120b` (`OpenAI-compatible Chat Completions`) |
+| Requests per concurrency level | `200` (`400` measured per provider / `800` total) |
+| Concurrency levels | `1, 2` |
+| Per-attempt timeout / retries | `2m0s` timeout, `--retries 6`, `--retry-max-backoff 1m0s` |
+| Warmup / repetitions / interrupted | `1` per provider / `1` run / `false` |
+
+#### Concurrency = 1 (`200` requests per provider)
+
+| Metric | Gemini | Cerebras |
+|---|---:|---:|
+| Attempted / Successful / Failed | 200 / 186 / 14 | 200 / 200 / 0 |
+| Final success rate | 93.0% | 100.0% |
+| First-attempt success rate | 89.0% (`178/200`) | 80.5% (`161/200`) |
+| Retries (`429` hits) | 13 (`11`) | 39 (`39`) |
+| Total backoff wait | 24,625.73 ms | 2,474,787.75 ms |
+| Peak in-flight requests | 1 | 1 |
+| Phase duration | 829,977.73 ms (`13m 50s`) | 2,612,171.88 ms (`43m 32s`) |
+| Wall-clock request throughput | 0.22 req/s | 0.08 req/s |
+| Completion token throughput | 28.40 tok/s | 9.80 tok/s |
+| Completion tokens (total / avg) | 23,568 / 126.7 | 25,600 / 128.0 |
+| Usage coverage | 186/186 | 200/200 |
+
+| Provider / metric (ms, successful attempts) | Samples | Min | Avg | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Gemini TTFT | 186 | 511.81 | 2,804.95 | 1,241.04 | 9,463.62 | 14,969.10 | 26,957.94 |
+| Gemini E2E | 186 | 893.25 | 3,994.77 | 2,295.18 | 11,521.66 | 15,517.65 | 27,398.14 |
+| Cerebras TTFT | 200 | 393.58 | 541.63 | 521.96 | 709.63 | 1,041.90 | 1,698.04 |
+| Cerebras E2E | 200 | 449.02 | 604.36 | 577.05 | 825.89 | 1,239.27 | 1,698.04 |
+
+Gemini concurrency-1 failures (`14`):
+
+```text
+stream error: This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later. (x14)
+```
+
+#### Concurrency = 2 (`200` requests per provider)
+
+| Metric | Gemini | Cerebras |
+|---|---:|---:|
+| Attempted / Successful / Failed | 200 / 182 / 18 | 200 / 200 / 0 |
+| Final success rate | 91.0% | 100.0% |
+| First-attempt success rate | 75.0% (`150/200`) | 37.5% (`75/200`) |
+| Retries (`429` hits) | 107 (`105`) | 135 (`132`) |
+| Total backoff wait | 510,104.17 ms | 7,849,669.96 ms |
+| Peak in-flight requests | 2 | 2 |
+| Phase duration | 677,995.85 ms (`11m 18s`) | 4,075,781.49 ms (`67m 56s`) |
+| Wall-clock request throughput | 0.27 req/s | 0.05 req/s |
+| Completion token throughput | 33.94 tok/s | 6.28 tok/s |
+| Completion tokens (total / avg) | 23,011 / 126.4 | 25,600 / 128.0 |
+| Usage coverage | 182/182 | 200/200 |
+
+| Provider / metric (ms, successful attempts) | Samples | Min | Avg | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Gemini TTFT | 182 | 409.23 | 3,028.11 | 1,181.29 | 10,177.44 | 13,154.34 | 14,277.86 |
+| Gemini E2E | 182 | 853.72 | 4,071.12 | 2,073.16 | 11,080.66 | 14,521.92 | 16,779.61 |
+| Cerebras TTFT | 200 | 400.93 | 752.24 | 531.44 | 1,148.44 | 7,228.70 | 11,348.13 |
+| Cerebras E2E | 200 | 452.48 | 817.77 | 599.15 | 1,268.09 | 7,229.46 | 11,480.31 |
+
+Gemini concurrency-2 failures (`18`):
+
+```text
+stream error: This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later. (x18)
+```
+
 ### Interpretation
 
-In this particular run:
+Across both runs (`3`-request zero-retry baseline and `200`-request retry-enabled comparison):
 
-- Cerebras showed lower TTFT and E2E latency and higher request/completion throughput than Gemini at concurrency 1 under this prompt and token budget—this does **not** establish that Cerebras is universally faster across all workloads or models.
-- Cerebras concurrency-1 requests `1` and `3` show `TTFT == E2E` (`493.91 ms` and `525.61 ms`) because `gpt-oss-120b` consumes reasoning tokens within `max_completion_tokens=128` (`delta.reasoning` counts toward the token budget) and delivered its generated output and stream completion together within the same read window.
-- Gemini completed all requests (`3/3`) at both tested concurrency levels.
-- Cerebras encountered `HTTP 429` rate-limit errors on `2/3` requests at concurrency 2, indicating that the workload hit a provider-side requests-per-minute limit rather than establishing a model-capacity ceiling.
+- **Streaming responsiveness (`200`-sample distributions):** On successful attempts, Cerebras (`gpt-oss-120b`) maintained ~`2.3x` faster median TTFT (`521.96 ms` at c=1, `531.44 ms` at c=2) and `3.5x–4.0x` faster median E2E (`577.05 ms` / `599.15 ms`) than Gemini (`p50 TTFT 1,241.04 ms / 1,181.29 ms`, `p50 E2E 2,295.18 ms / 2,073.16 ms`), with tight `p95` E2E (`825.89 ms` at c=1, `1,268.09 ms` at c=2).
+- **Rate-limit throttling vs model capacity:** Cerebras hit `5`-RPM (`Retry-After: 56–59s`) and hourly (`Requests per hour limit exceeded`) `HTTP 429` caps (`First-attempt success: 80.5%` at c=1, `37.5%` at c=2, recovering `100%` of requests via `--retries 6`). Because Caliper reports wall-clock phase throughput and backoff separately from streaming latency, Cerebras's high per-request streaming speed is clearly visible alongside its lower quota-limited wall-clock throughput (`0.08` and `0.05 req/s`).
+- **Gemini free-tier throttling & mid-stream demand errors:** Gemini hit its `15` RPM free-tier limit (`11` `429`s at c=1, `105` `429`s at c=2) plus non-retryable mid-stream high-demand errors (`14` at c=1, `18` at c=2), yielding `93.0%` and `91.0%` final success rates.
+- **Same-window `TTFT == E2E` behavior on `gpt-oss-120b`:** Some Cerebras requests (e.g., baseline concurrency-1 requests `1` and `3` at `493.91 ms` and `525.61 ms`) show identical TTFT and E2E because `gpt-oss-120b` consumes reasoning tokens within `max_completion_tokens=128` (`delta.reasoning` counts toward the token budget) and delivered its generated output and stream completion together within the same read window.
 
-These results are an initial observation, not a definitive provider ranking. Larger samples, more repetitions, and controlled rate-limit headroom are needed before drawing broader conclusions.
+These results reflect the tested free/sandbox account rate limits rather than uncapped production tiers; benchmarking higher-concurrency scaling requires matching tier rate-limit headroom.
 
 ## Example JSON report
 
@@ -293,7 +376,7 @@ The complete report retains individual request observations and provider errors,
 A few measurement choices are intentional:
 
 - **Provider-specific adapters:** Native streaming protocols are handled independently instead of forcing every provider through an assumed identical response format.
-- **Real stream measurements:** TTFT and E2E are measured monotonically from request dispatch and received stream data, with zero automatic retries.
+- **Real stream measurements:** TTFT and E2E are measured monotonically from request dispatch and received stream data, with zero retries by default (`--retries 0`). When `--retries > 0` is opted in, transient `429`/`5xx`/stream errors back off via `Retry-After` / exponential wait while streaming latencies still measure the final successful attempt and first-attempt success, retries, `429` counts, and total backoff stay explicitly reported.
 - **Explicit failures:** HTTP errors, incomplete streams, dropped arrivals, and cancelled requests remain visible in the report.
 - **Honest metrics:** ITL is marked unavailable when token-level timing cannot be established reliably, and token counts are never mixed across providers' tokenizers.
 - **Structured output:** JSON reports preserve request-level data for repeatable analysis.
