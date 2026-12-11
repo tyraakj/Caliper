@@ -110,68 +110,96 @@ Comparison results can be exported as JSON for inspection and further analysis.
 
 ## Benchmark results
 
-The following side-by-side results come from a real live benchmark run on **December 11, 2026** (`compare-results.json`).
+The following side-by-side results come from a real live benchmark run on **December 11, 2026** (raw data: [compare-results.json](compare-results.json)).
 
 ### Configuration
 
 | Parameter | Value |
 |---|---|
-| Providers | Gemini (`gemini-3.5-flash-lite`), Cerebras (`gpt-oss-120b`) |
+| Timestamp (UTC) | `2026-12-11T11:30:06Z` |
+| Gemini target | `gemini-3.5-flash-lite` (`Gemini generateContent SSE`) |
+| Cerebras target | `gpt-oss-120b` (`OpenAI-compatible Chat Completions`) |
 | Requests per concurrency level | 3 |
 | Concurrency levels | 1, 2 |
 | Maximum completion tokens | 128 |
-| Request timeout | 60 seconds |
-| Warmup requests | 1 per provider |
-| Benchmark repetitions | 1 |
+| Request timeout | 60 seconds (`1m0s`) |
+| Warmup requests | 1 per provider (excluded from metrics) |
+| Benchmark repetitions (`runs`) | 1 |
 | Workload | Closed-loop |
+| Interrupted | `false` |
 | Prompt | `Explain how a bounded worker pool handles backpressure.` |
 
-### Measured results — Concurrency = 1 (3 samples per provider)
+### Measured results — Concurrency = 1
 
 | Metric | Gemini | Cerebras |
 |---|---:|---:|
-| Successful requests | 3/3 | 3/3 |
-| Success rate | 100% | 100% |
-| Average TTFT | 829 ms | 484 ms |
-| Average E2E latency | 1,146 ms | 504 ms |
+| Attempted / Successful / Failed | 3 / 3 / 0 | 3 / 3 / 0 |
+| Success rate | 100.0% | 100.0% |
+| Peak in-flight requests | 1 | 1 |
+| Phase duration | 3,438.83 ms | 1,511.03 ms |
 | Request throughput | 0.87 req/s | 1.99 req/s |
-| Completion throughput | 108.18 tok/s | 254.13 tok/s |
-| Average completion tokens | 124 | 128 |
+| Completion token throughput | 108.18 tok/s | 254.13 tok/s |
+| Completion tokens (total / avg) | 372 / 124.0 | 384 / 128.0 |
+| Usage coverage | 3/3 | 3/3 |
+| ITL | unavailable *(no token-level SSE boundaries)* | unavailable *(no token-level SSE boundaries)* |
 
-| Provider / metric (ms, N = 3) | p50 | p95 | p99 |
-|---|---:|---:|---:|
-| Gemini TTFT | 764.81 | 992.68 | 992.68 |
-| Gemini E2E | 1,048.64 | 1,361.34 | 1,361.34 |
-| Cerebras TTFT | 493.91 | 525.61 | 525.61 |
-| Cerebras E2E | 493.91 | 525.61 | 525.61 |
+| Provider / metric (ms) | Samples | Min | Avg | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Gemini TTFT | 3 | 729.72 | 829.07 | 764.81 | 992.68 | 992.68 | 992.68 |
+| Gemini E2E | 3 | 1,028.86 | 1,146.28 | 1,048.64 | 1,361.34 | 1,361.34 | 1,361.34 |
+| Cerebras TTFT | 3 | 432.56 | 484.03 | 493.91 | 525.61 | 525.61 | 525.61 |
+| Cerebras E2E | 3 | 491.50 | 503.68 | 493.91 | 525.61 | 525.61 | 525.61 |
 
-### Measured results — Concurrency = 2 (Gemini: 3 samples, Cerebras: 1 sample, 2 failed)
+### Measured results — Concurrency = 2
 
 | Metric | Gemini | Cerebras |
 |---|---:|---:|
-| Successful requests | 3/3 | 1/3 |
-| Failed requests | 0 | 2 |
-| Success rate | 100% | 33.3% |
-| Average TTFT (successful samples) | 1,365 ms | 447 ms |
-| Average E2E latency (successful samples) | 1,757 ms | 514 ms |
+| Attempted / Successful / Failed | 3 / 3 / 0 | 3 / 1 / 2 |
+| Success rate | 100.0% | 33.3% |
 | Peak in-flight requests | 2 | 2 |
+| Phase duration | 2,916.59 ms | 756.33 ms |
+| Request throughput | 1.03 req/s | 1.32 req/s |
+| Completion token throughput | 127.55 tok/s | 169.24 tok/s |
+| Completion tokens (total / avg) | 372 / 124.0 | 128 / 128.0 |
+| Usage coverage | 3/3 | 1/1 |
+| ITL | unavailable *(no token-level SSE boundaries)* | unavailable *(no token-level SSE boundaries)* |
 
-| Provider / metric (ms) | Samples | p50 | p95 | p99 |
-|---|---:|---:|---:|---:|
-| Gemini TTFT | 3 | 1,210.48 | 1,949.69 | 1,949.69 |
-| Gemini E2E | 3 | 1,697.42 | 2,355.72 | 2,355.72 |
-| Cerebras TTFT | 1 | 446.97 | 446.97 | 446.97 |
-| Cerebras E2E | 1 | 514.13 | 514.13 | 514.13 |
+| Provider / metric (ms) | Samples | Min | Avg | p50 | p95 | p99 | Max |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Gemini TTFT | 3 | 933.92 | 1,364.70 | 1,210.48 | 1,949.69 | 1,949.69 | 1,949.69 |
+| Gemini E2E | 3 | 1,219.18 | 1,757.44 | 1,697.42 | 2,355.72 | 2,355.72 | 2,355.72 |
+| Cerebras TTFT | 1 | 446.97 | 446.97 | 446.97 | 446.97 | 446.97 | 446.97 |
+| Cerebras E2E | 1 | 514.13 | 514.13 | 514.13 | 514.13 | 514.13 | 514.13 |
 
 > **Sample-size caveat:** This is an initial validation run with three measured requests per provider at each concurrency level (and only **1 successful sample** for Cerebras at concurrency 2 due to HTTP 429 rate limits). The reported p95 and p99 values are included for completeness, but should not be interpreted as statistically stable tail-latency estimates. Larger runs are needed for meaningful percentile comparisons.
 
-Cerebras returned HTTP 429 errors for two requests:
+Cerebras returned HTTP 429 errors for two requests at concurrency 2:
 
 ```text
 HTTP 429: Requests per minute limit exceeded - too many requests sent.
 ```
 
 These failures are included in the benchmark results rather than being silently discarded.
+
+<details>
+<summary>Individual request-level observations (from <code>compare-results.json</code>)</summary>
+
+| Provider | Concurrency | Request | TTFT (ms) | E2E (ms) | Completion tokens | Status / Error |
+|---|---:|---:|---:|---:|---:|---|
+| Gemini | 1 | 1 | 764.81 | 1,028.86 | 124 | OK |
+| Gemini | 1 | 2 | 992.68 | 1,361.34 | 124 | OK |
+| Gemini | 1 | 3 | 729.72 | 1,048.64 | 124 | OK |
+| Gemini | 2 | 1 | 933.92 | 1,219.18 | 124 | OK |
+| Gemini | 2 | 2 | 1,949.69 | 2,355.72 | 124 | OK |
+| Gemini | 2 | 3 | 1,210.48 | 1,697.42 | 124 | OK |
+| Cerebras | 1 | 1 | 493.91 | 493.91 | 128 | OK |
+| Cerebras | 1 | 2 | 432.56 | 491.50 | 128 | OK |
+| Cerebras | 1 | 3 | 525.61 | 525.61 | 128 | OK |
+| Cerebras | 2 | 1 | — | — | — | `HTTP 429: Requests per minute limit exceeded - too many requests sent.` |
+| Cerebras | 2 | 2 | 446.97 | 514.13 | 128 | OK |
+| Cerebras | 2 | 3 | — | — | — | `HTTP 429: Requests per minute limit exceeded - too many requests sent.` |
+
+</details>
 
 ### Interpretation
 
