@@ -9,27 +9,84 @@ import (
 	"caliper/internal/metrics"
 )
 
+const divider = "========================================"
+
+// RunMetadata describes the benchmark configuration and completion status for reporting.
+type RunMetadata struct {
+	Backend         string
+	Model           string
+	Protocol        string
+	Workload        string
+	PlannedPhases   int
+	PlannedRequests int
+	Interrupted     bool
+}
+
 // Render prints a formatted benchmark summary to w.
-func Render(w io.Writer, model string, summaries []metrics.LevelSummary) error {
-	if _, err := fmt.Fprintf(w, "CALIPER — CEREBRAS BENCHMARK\n\nModel: %s\nStreaming: enabled\n", model); err != nil {
+func Render(w io.Writer, meta RunMetadata, summaries []metrics.LevelSummary) error {
+	backend := fallbackString(meta.Backend, "Cerebras")
+	protocol := fallbackString(meta.Protocol, "OpenAI-compatible Chat Completions")
+	workload := fallbackString(meta.Workload, "Closed-loop")
+
+	if _, err := fmt.Fprintf(
+		w,
+		"CALIPER — INFERENCE BENCHMARK\n\nBackend: %s\nModel: %s\nProtocol: %s\nStreaming: enabled\nWorkload: %s\n",
+		backend,
+		meta.Model,
+		protocol,
+		workload,
+	); err != nil {
 		return err
 	}
 
-	var totalSuccessful, totalFailed, totalSkipped int
+	var totalSuccessful, totalFailed, totalSkipped, completedPhases, completedRequests int
 	for _, s := range summaries {
 		totalSuccessful += s.Successful
 		totalFailed += s.Failed
 		totalSkipped += s.Skipped
+		completedRequests += s.Attempted
+		if s.Skipped == 0 {
+			completedPhases++
+		}
 		if err := renderLevel(w, s); err != nil {
 			return err
 		}
+	}
+
+	if _, err := fmt.Fprintf(w, "\n%s\n", divider); err != nil {
+		return err
+	}
+
+	if meta.Interrupted {
+		plannedPhases := meta.PlannedPhases
+		if plannedPhases <= 0 {
+			plannedPhases = len(summaries)
+		}
+		plannedRequests := meta.PlannedRequests
+		if plannedRequests <= 0 {
+			for _, s := range summaries {
+				plannedRequests += s.TotalRequests
+			}
+		}
+		skippedRequests := max(0, plannedRequests-completedRequests)
+
+		_, err := fmt.Fprintf(
+			w,
+			"Benchmark interrupted.\nCompleted phases:         %d/%d\nCompleted requests:       %d/%d\nSkipped requests:         %d\n",
+			completedPhases,
+			plannedPhases,
+			completedRequests,
+			plannedRequests,
+			skippedRequests,
+		)
+		return err
 	}
 
 	footer := "Benchmark completed with errors."
 	if totalSuccessful > 0 && totalFailed == 0 && totalSkipped == 0 {
 		footer = "Benchmark completed successfully."
 	}
-	_, err := fmt.Fprintf(w, "\n%s\n", footer)
+	_, err := fmt.Fprintln(w, footer)
 	return err
 }
 
@@ -41,8 +98,12 @@ func renderLevel(w io.Writer, s metrics.LevelSummary) error {
 
 	if _, err := fmt.Fprintf(
 		w,
-		"\n%s\nRequests:     %d\nSuccessful:   %d\nFailed:       %d\n",
+		"\n%s\n%s\n%s\n\nConfigured concurrency:   %d\nPeak in-flight requests:  %d\nRequests:                 %d\nSuccessful:               %d\nFailed:                   %d\n",
+		divider,
 		header,
+		divider,
+		s.Concurrency,
+		s.PeakInFlight,
 		s.TotalRequests,
 		s.Successful,
 		s.Failed,
@@ -51,21 +112,36 @@ func renderLevel(w io.Writer, s metrics.LevelSummary) error {
 	}
 
 	if s.Skipped > 0 {
-		if _, err := fmt.Fprintf(w, "Skipped:      %d (not dispatched due to cancellation)\n", s.Skipped); err != nil {
+		if _, err := fmt.Fprintf(w, "Skipped:                  %d (not dispatched due to cancellation)\n", s.Skipped); err != nil {
 			return err
 		}
 	}
 
-	if _, err := fmt.Fprintf(w, "Success rate: %.1f%%\nDuration:     %s\n", s.SuccessRate*100.0, formatDuration(s.Duration)); err != nil {
+	if _, err := fmt.Fprintf(
+		w,
+		"Success rate:             %.1f%%\nPhase duration:           %s\n",
+		s.SuccessRate*100.0,
+		formatDuration(s.Duration),
+	); err != nil {
 		return err
 	}
 
 	if s.HasRequestThroughput {
-		if _, err := fmt.Fprintf(w, "Request throughput: %.2f req/s\n", s.RequestThroughput); err != nil {
+		if _, err := fmt.Fprintf(w, "Request throughput:       %.2f req/s\n", s.RequestThroughput); err != nil {
 			return err
 		}
 	} else {
-		if _, err := fmt.Fprintln(w, "Request throughput: n/a"); err != nil {
+		if _, err := fmt.Fprintln(w, "Request throughput:       n/a"); err != nil {
+			return err
+		}
+	}
+
+	if s.HasCompletionTokenThroughput {
+		if _, err := fmt.Fprintf(w, "Completion throughput:    %.2f tok/s\n", s.CompletionTokenThroughput); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(w, "Completion throughput:    unavailable (usage not returned)"); err != nil {
 			return err
 		}
 	}
@@ -77,7 +153,7 @@ func renderLevel(w io.Writer, s metrics.LevelSummary) error {
 		return err
 	}
 
-	if _, err := fmt.Fprintln(w, "\nITL:          unavailable (no token-level SSE boundaries)"); err != nil {
+	if _, err := fmt.Fprintln(w, "\nITL: unavailable\nReason: No reliable token-level SSE boundaries."); err != nil {
 		return err
 	}
 
@@ -99,19 +175,20 @@ func renderLevel(w io.Writer, s metrics.LevelSummary) error {
 }
 
 func renderLatencyBlock(w io.Writer, title string, stats metrics.LatencyStats) error {
+	heading := fmt.Sprintf("%s (%s)", title, sampleCountLabel(stats.SampleCount))
 	if !stats.HasStats {
 		_, err := fmt.Fprintf(
 			w,
-			"\n%s\n  Min:        n/a\n  Average:    n/a\n  p50:        n/a\n  p95:        n/a\n  Max:        n/a\n",
-			title,
+			"\n%s\n  Min:                    n/a\n  Average:                n/a\n  p50:                    n/a\n  p95:                    n/a\n  Max:                    n/a\n",
+			heading,
 		)
 		return err
 	}
 
 	_, err := fmt.Fprintf(
 		w,
-		"\n%s\n  Min:        %s\n  Average:    %s\n  p50:        %s\n  p95:        %s\n  Max:        %s\n",
-		title,
+		"\n%s\n  Min:                    %s\n  Average:                %s\n  p50:                    %s\n  p95:                    %s\n  Max:                    %s\n",
+		heading,
 		formatDuration(stats.Min),
 		formatDuration(stats.Average),
 		formatDuration(stats.P50),
@@ -123,28 +200,194 @@ func renderLatencyBlock(w io.Writer, title string, stats metrics.LatencyStats) e
 
 func renderTokens(w io.Writer, s metrics.LevelSummary) error {
 	if !s.HasUsage {
-		_, err := fmt.Fprintln(w, "Completion tokens: unavailable (usage not returned)")
+		_, err := fmt.Fprintln(w, "\nCompletion token usage:   unavailable (usage not returned)")
 		return err
-	}
-
-	throughputStr := "unavailable"
-	if s.HasCompletionTokenThroughput {
-		throughputStr = fmt.Sprintf("%.2f tok/s", s.CompletionTokenThroughput)
 	}
 
 	_, err := fmt.Fprintf(
 		w,
-		"Completion tokens\n  Usage coverage: %d/%d successful requests\n  Total:          %d\n  Avg/req:        %.1f\n  Throughput:     %s\n",
+		"\nCompletion token usage\n  Coverage:                 %d/%d successful requests\n  Total:                    %d\n  Average:                  %.1f\n",
 		s.UsageCount,
 		s.Successful,
 		s.TotalCompletionTokens,
 		s.AvgCompletionTokens,
-		throughputStr,
 	)
 	return err
+}
+
+func sampleCountLabel(n int) string {
+	if n == 1 {
+		return "1 sample"
+	}
+	return fmt.Sprintf("%d samples", n)
+}
+
+func fallbackString(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
 }
 
 func formatDuration(d time.Duration) string {
 	ms := float64(d) / float64(time.Millisecond)
 	return fmt.Sprintf("%.2f ms", ms)
+}
+
+// RenderOpenLoop prints an open-loop traffic generation and generator-health summary to w.
+func RenderOpenLoop(w io.Writer, meta RunMetadata, s metrics.OpenLoopSummary) error {
+	provider := fallbackString(meta.Backend, "Cerebras")
+	protocol := fallbackString(meta.Protocol, "OpenAI-compatible Chat Completions")
+
+	if _, err := fmt.Fprintf(
+		w,
+		"CALIPER — OPEN-LOOP BENCHMARK\n\nProvider: %s\nModel: %s\nProtocol: %s\nStreaming: enabled\nMode: Open-loop\nTarget RPS: %.2f\nScheduling duration: %s\nBenchmark duration: %s\nMax in-flight: %d\nQueue capacity: %d\n",
+		provider,
+		meta.Model,
+		protocol,
+		s.Config.TargetRPS,
+		formatDuration(s.SchedulingDuration),
+		formatDuration(s.BenchmarkDuration),
+		s.Config.MaxInFlight,
+		s.Config.QueueSize,
+	); err != nil {
+		return err
+	}
+
+	if _, err := fmt.Fprintf(
+		w,
+		"\n%s\nTRAFFIC GENERATION\n%s\nScheduled arrivals:       %d\nEnqueued:                 %d\nDispatched:               %d\nDropped:                  %d\nCancelled queued:         %d\n",
+		divider,
+		divider,
+		s.ScheduledArrivals,
+		s.Enqueued,
+		s.Dispatched,
+		s.Dropped,
+		s.CancelledQueued,
+	); err != nil {
+		return err
+	}
+
+	if _, err := fmt.Fprintf(
+		w,
+		"\nEXECUTION\nSuccessful:               %d\nFailed:                   %d\nSuccess rate:             %.1f%%\nMaximum in-flight:        %d\n",
+		s.Successful,
+		s.Failed,
+		s.SuccessRate*100.0,
+		s.MaxInFlight,
+	); err != nil {
+		return err
+	}
+
+	if s.HasRequestThroughput {
+		if _, err := fmt.Fprintf(w, "Request throughput:       %.2f req/s\n", s.RequestThroughput); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(w, "Request throughput:       n/a"); err != nil {
+			return err
+		}
+	}
+
+	if s.HasCompletionTokenThroughput {
+		if _, err := fmt.Fprintf(w, "Completion throughput:    %.2f tok/s\n", s.CompletionTokenThroughput); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(w, "Completion throughput:    unavailable (usage not returned)"); err != nil {
+			return err
+		}
+	}
+
+	if _, err := fmt.Fprintf(
+		w,
+		"\nGENERATOR HEALTH\nTarget RPS:               %.2f\nAchieved dispatch RPS:    %.2f\nAverage scheduler lag:    %s\np50 scheduler lag:        %s\np95 scheduler lag:        %s\nMaximum scheduler lag:    %s\nAverage queue wait:       %s\nMaximum queue depth:      %d\n",
+		s.Config.TargetRPS,
+		s.AchievedDispatchRPS,
+		formatStatDuration(s.SchedulerLag, s.SchedulerLag.Average),
+		formatStatDuration(s.SchedulerLag, s.SchedulerLag.P50),
+		formatStatDuration(s.SchedulerLag, s.SchedulerLag.P95),
+		formatStatDuration(s.SchedulerLag, s.SchedulerLag.Max),
+		formatDuration(s.AvgQueueWait),
+		s.MaxQueueDepth,
+	); err != nil {
+		return err
+	}
+
+	if _, err := fmt.Fprintln(w, "\nLATENCY"); err != nil {
+		return err
+	}
+	if err := renderLatencyBlock(w, "TTFT", s.TTFT); err != nil {
+		return err
+	}
+	if err := renderLatencyBlock(w, "End-to-end latency", s.EndToEnd); err != nil {
+		return err
+	}
+
+	if _, err := fmt.Fprintln(w, "\nITL: unavailable\nReason: No reliable token-level SSE boundaries."); err != nil {
+		return err
+	}
+
+	if !s.HasUsage {
+		if _, err := fmt.Fprintln(w, "\nCompletion token usage:   unavailable (usage not returned)"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(
+			w,
+			"\nCompletion token usage\n  Coverage:                 %d/%d successful requests\n  Total:                    %d\n  Average:                  %.1f\n",
+			s.UsageCount,
+			s.Successful,
+			s.TotalCompletionTokens,
+			s.AvgCompletionTokens,
+		); err != nil {
+			return err
+		}
+	}
+
+	if s.GeneratorSaturated {
+		if _, err := fmt.Fprintln(w, "\nGENERATOR WARNING:\nActual dispatch rate was below the configured target."); err != nil {
+			return err
+		}
+	}
+
+	if len(s.Errors) > 0 {
+		if _, err := fmt.Fprintln(w, "\nErrors"); err != nil {
+			return err
+		}
+		for i, errMsg := range s.Errors {
+			if _, err := fmt.Fprintf(w, "  %d. %s\n", i+1, errMsg); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := fmt.Fprintf(w, "\n%s\n", divider); err != nil {
+		return err
+	}
+
+	if meta.Interrupted {
+		_, err := fmt.Fprintf(
+			w,
+			"Benchmark interrupted.\nCompleted requests:       %d/%d\nCancelled queued:         %d\n",
+			s.Dispatched,
+			s.ScheduledArrivals,
+			s.CancelledQueued,
+		)
+		return err
+	}
+
+	footer := "Benchmark completed with errors."
+	if s.Successful > 0 && s.Failed == 0 && s.Dropped == 0 && s.CancelledQueued == 0 {
+		footer = "Benchmark completed successfully."
+	}
+	_, err := fmt.Fprintln(w, footer)
+	return err
+}
+
+func formatStatDuration(stats metrics.LatencyStats, d time.Duration) string {
+	if !stats.HasStats {
+		return "n/a"
+	}
+	return formatDuration(d)
 }
