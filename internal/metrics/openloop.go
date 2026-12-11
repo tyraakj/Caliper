@@ -28,6 +28,11 @@ type OpenLoopSummary struct {
 	Successful                   int
 	Failed                       int
 	SuccessRate                  float64
+	FirstAttemptSuccessful       int
+	FirstAttemptSuccessRate      float64
+	TotalRetries                 int
+	TotalRateLimitHits           int
+	TotalBackoffDuration         time.Duration
 	MaxInFlight                  int
 	MaxQueueDepth                int
 	AchievedDispatchRPS          float64
@@ -83,6 +88,14 @@ func SummarizeOpenLoop(res benchmark.OpenLoopResult) OpenLoopSummary {
 
 		summary.Dispatched++
 		summary.Completed++
+		if r.Attempts > 1 {
+			summary.TotalRetries += r.Attempts - 1
+		}
+		summary.TotalRateLimitHits += r.RateLimitHits
+		summary.TotalBackoffDuration += r.BackoffDuration
+		if (r.Attempts == 0 && r.Err == nil) || r.FirstAttemptSucceeded {
+			summary.FirstAttemptSuccessful++
+		}
 
 		lag := r.DispatchedAt.Sub(r.ScheduledAt)
 		if lag < 0 {
@@ -115,6 +128,7 @@ func SummarizeOpenLoop(res benchmark.OpenLoopResult) OpenLoopSummary {
 
 	if summary.Dispatched > 0 {
 		summary.SuccessRate = float64(summary.Successful) / float64(summary.Dispatched)
+		summary.FirstAttemptSuccessRate = float64(summary.FirstAttemptSuccessful) / float64(summary.Dispatched)
 		summary.AvgQueueWait = totalQueueWait / time.Duration(summary.Dispatched)
 	}
 	if summary.SchedulingDuration > 0 {

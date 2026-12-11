@@ -32,6 +32,11 @@ type LevelSummary struct {
 	Failed                       int
 	Skipped                      int
 	SuccessRate                  float64
+	FirstAttemptSuccessful       int
+	FirstAttemptSuccessRate      float64
+	TotalRetries                 int
+	TotalRateLimitHits           int
+	TotalBackoffDuration         time.Duration
 	RequestThroughput            float64
 	HasRequestThroughput         bool
 	TTFT                         LatencyStats
@@ -75,6 +80,14 @@ func Summarize(phase benchmark.PhaseResult) LevelSummary {
 			continue
 		}
 		summary.Attempted++
+		if r.Attempts > 1 {
+			summary.TotalRetries += r.Attempts - 1
+		}
+		summary.TotalRateLimitHits += r.RateLimitHits
+		summary.TotalBackoffDuration += r.BackoffDuration
+		if (r.Attempts == 0 && r.Err == nil) || r.FirstAttemptSucceeded {
+			summary.FirstAttemptSuccessful++
+		}
 		if r.Err != nil {
 			summary.Failed++
 			summary.Errors = append(summary.Errors, r.Err.Error())
@@ -94,6 +107,7 @@ func Summarize(phase benchmark.PhaseResult) LevelSummary {
 
 	if summary.Attempted > 0 {
 		summary.SuccessRate = float64(summary.Successful) / float64(summary.Attempted)
+		summary.FirstAttemptSuccessRate = float64(summary.FirstAttemptSuccessful) / float64(summary.Attempted)
 	}
 
 	summary.TTFT = computeLatencyStats(ttfts)

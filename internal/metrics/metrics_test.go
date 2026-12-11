@@ -142,3 +142,50 @@ func TestSummarizeAllFailed(t *testing.T) {
 		t.Fatalf("RequestThroughput = (%v, %v), want (0, true)", s.RequestThroughput, s.HasRequestThroughput)
 	}
 }
+
+func TestSummarizeRetryAndRateLimitMetrics(t *testing.T) {
+	phase := benchmark.PhaseResult{
+		Phase:    benchmark.PhaseSpec{Name: "Concurrency: 2", Concurrency: 2, Requests: 3},
+		Duration: 2 * time.Second,
+		Results: []benchmark.RequestResult{
+			{
+				TTFT:                  10 * time.Millisecond,
+				Latency:               50 * time.Millisecond,
+				Attempts:              1,
+				FirstAttemptSucceeded: true,
+			},
+			{
+				TTFT:                  15 * time.Millisecond,
+				Latency:               60 * time.Millisecond,
+				Attempts:              3,
+				RateLimitHits:         2,
+				BackoffDuration:       400 * time.Millisecond,
+				FirstAttemptSucceeded: false,
+			},
+			{
+				Attempts:              2,
+				RateLimitHits:         2,
+				BackoffDuration:       200 * time.Millisecond,
+				FirstAttemptSucceeded: false,
+				Err:                   errors.New("HTTP 429: limit"),
+			},
+		},
+	}
+
+	s := Summarize(phase)
+	if s.FirstAttemptSuccessful != 1 {
+		t.Fatalf("FirstAttemptSuccessful = %d, want 1", s.FirstAttemptSuccessful)
+	}
+	if math.Abs(s.FirstAttemptSuccessRate-(1.0/3.0)) > 1e-6 {
+		t.Fatalf("FirstAttemptSuccessRate = %v, want 1/3", s.FirstAttemptSuccessRate)
+	}
+	if s.TotalRetries != 3 {
+		t.Fatalf("TotalRetries = %d, want 3", s.TotalRetries)
+	}
+	if s.TotalRateLimitHits != 4 {
+		t.Fatalf("TotalRateLimitHits = %d, want 4", s.TotalRateLimitHits)
+	}
+	if s.TotalBackoffDuration != 600*time.Millisecond {
+		t.Fatalf("TotalBackoffDuration = %v, want 600ms", s.TotalBackoffDuration)
+	}
+}
