@@ -27,11 +27,12 @@ type RequestResult struct {
 	Err                 error
 }
 
-// PhaseResult holds the overall wall-clock duration and per-request results for a phase.
+// PhaseResult holds the overall wall-clock duration, peak achieved concurrency, and per-request results for a phase.
 type PhaseResult struct {
-	Phase    PhaseSpec
-	Duration time.Duration
-	Results  []RequestResult
+	Phase        PhaseSpec
+	Duration     time.Duration
+	PeakInFlight int
+	Results      []RequestResult
 }
 
 // Requester executes one benchmark request and returns its result without retrying.
@@ -74,6 +75,8 @@ func Run(ctx context.Context, phases []PhaseSpec, reqFn Requester) ([]PhaseResul
 func runPhase(ctx context.Context, phase PhaseSpec, reqFn Requester) (PhaseResult, error) {
 	results := make([]RequestResult, phase.Requests)
 	var nextIdx atomic.Int64
+	var inFlight atomic.Int64
+	var peakInFlight atomic.Int64
 
 	workerCount := min(phase.Concurrency, phase.Requests)
 	var wg sync.WaitGroup
@@ -95,7 +98,7 @@ func runPhase(ctx context.Context, phase PhaseSpec, reqFn Requester) (PhaseResul
 					results[idx] = RequestResult{Skipped: true, Err: err}
 					return
 				}
-				results[idx] = reqFn(ctx)
+				results[idx] = invokeWithInFlight(ctx, reqFn, &inFlight, &peakInFlight)
 			}
 		}()
 	}
@@ -110,8 +113,21 @@ func runPhase(ctx context.Context, phase PhaseSpec, reqFn Requester) (PhaseResul
 	}
 
 	return PhaseResult{
-		Phase:    phase,
-		Duration: phaseDuration,
-		Results:  results,
+		Phase:        phase,
+		Duration:     phaseDuration,
+		PeakInFlight: int(peakInFlight.Load()),
+		Results:      results,
 	}, ctx.Err()
+}
+
+func invokeWithInFlight(ctx context.Context, reqFn Requester, inFlight, peakInFlight *atomic.Int64) RequestResult {
+	cur := inFlight.Add(1)
+	defer inFlight.Add(-1)
+	for {
+		prev := peakInFlight.Load()
+		if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	return reqFn(ctx)
 }

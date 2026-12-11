@@ -74,6 +74,10 @@ func TestRunRespectsConcurrencyBoundsAndSequentialPhases(t *testing.T) {
 	checkMax("Concurrency: 4", 4)
 	checkMax("Concurrency: 2", 2)
 
+	if out[0].PeakInFlight != 1 || out[1].PeakInFlight != 4 || out[2].PeakInFlight != 2 {
+		t.Fatalf("PeakInFlight = (%d, %d, %d), want (1, 4, 2)", out[0].PeakInFlight, out[1].PeakInFlight, out[2].PeakInFlight)
+	}
+
 	// Concurrency 4 with 6 requests * 25ms takes ~50ms (2 waves), well below serial 150ms.
 	if out[1].Duration >= 120*time.Millisecond {
 		t.Fatalf("Concurrency 4 duration = %v, expected concurrent execution < 120ms", out[1].Duration)
