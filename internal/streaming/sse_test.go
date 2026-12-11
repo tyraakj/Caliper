@@ -86,13 +86,17 @@ func TestParseSSEMultipleEventsInSingleReadAndLongLine(t *testing.T) {
 	}
 }
 
-func TestParseSSEIgnoresReasoningOnlyUntilContentDelta(t *testing.T) {
+func TestParseSSEMeasuresTTFTOnReasoningDelta(t *testing.T) {
 	payload := "data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n\n" +
 		"data: [DONE]\n\n"
 
-	_, err := ParseSSE(context.Background(), strings.NewReader(payload), time.Now())
-	if err == nil || !strings.Contains(err.Error(), "no non-empty content") {
-		t.Fatalf("expected missing content error, got %v", err)
+	start := time.Now().Add(-10 * time.Millisecond)
+	res, err := ParseSSE(context.Background(), strings.NewReader(payload), start)
+	if err != nil {
+		t.Fatalf("ParseSSE reasoning delta: %v", err)
+	}
+	if res.TTFT <= 0 || res.Latency < res.TTFT {
+		t.Fatalf("unexpected timings on reasoning delta: TTFT=%v Latency=%v", res.TTFT, res.Latency)
 	}
 }
 
@@ -120,7 +124,7 @@ func TestParseSSEErrors(t *testing.T) {
 		{
 			name:    "DONE with empty content only",
 			payload: "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: [DONE]\n\n",
-			wantErr: "no non-empty content",
+			wantErr: "no non-empty",
 		},
 	}
 
@@ -134,6 +138,37 @@ func TestParseSSEErrors(t *testing.T) {
 				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestReadSSEEventsStreamsFramesAndStopsEarly(t *testing.T) {
+	payload := ": comment\n\n" +
+		"data: {\"n\":1}\n\n" +
+		"data: {\"n\":\r\n" +
+		"data: 2}\r\n\r\n"
+
+	var got []string
+	err := ReadSSEEvents(context.Background(), &oneByteReader{r: strings.NewReader(payload)}, func(p []byte) (bool, error) {
+		got = append(got, string(p))
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("ReadSSEEvents: %v", err)
+	}
+	if len(got) != 2 || got[0] != `{"n":1}` || got[1] != "{\"n\":\n2}" {
+		t.Fatalf("events = %#v", got)
+	}
+
+	var count int
+	err = ReadSSEEvents(context.Background(), strings.NewReader("data: first\n\ndata: second\n\n"), func(p []byte) (bool, error) {
+		count++
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ReadSSEEvents early stop: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("count = %d, want 1", count)
 	}
 }
 

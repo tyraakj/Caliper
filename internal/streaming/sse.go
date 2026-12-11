@@ -22,7 +22,8 @@ type Result struct {
 type sseChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			Content   string `json:"content"`
+			Reasoning string `json:"reasoning"`
 		} `json:"delta"`
 	} `json:"choices"`
 	Usage *struct {
@@ -33,29 +34,75 @@ type sseChunk struct {
 	} `json:"error"`
 }
 
-// ParseSSE incrementally parses an OpenAI-compatible SSE stream until data: [DONE],
-// capturing TTFT on the first non-empty delta.content and end-to-end latency on completion.
-func ParseSSE(ctx context.Context, body io.Reader, start time.Time) (Result, error) {
+// ReadSSEEvents reads SSE data events incrementally from body until io.EOF or onEvent returns stop=true.
+func ReadSSEEvents(ctx context.Context, body io.Reader, onEvent func(payload []byte) (stop bool, err error)) error {
+	if onEvent == nil {
+		return errors.New("onEvent callback must not be nil")
+	}
+
 	reader := bufio.NewReader(body)
 	var dataLines []string
-	var result Result
-	var gotContent bool
-	var sawDone bool
 
-	flushEvent := func() (bool, error) {
+	flush := func() (bool, error) {
 		if len(dataLines) == 0 {
 			return false, nil
 		}
 		payload := strings.Join(dataLines, "\n")
 		dataLines = dataLines[:0]
+		return onEvent([]byte(payload))
+	}
 
-		if strings.TrimSpace(payload) == "[DONE]" {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			trimmed := strings.TrimRight(line, "\r\n")
+			switch {
+			case trimmed == "":
+				stop, ferr := flush()
+				if ferr != nil {
+					return ferr
+				}
+				if stop {
+					return nil
+				}
+			case strings.HasPrefix(trimmed, ":"):
+				// SSE comment / keepalive; ignore.
+			case strings.HasPrefix(trimmed, "data:"):
+				val := strings.TrimPrefix(trimmed, "data:")
+				val = strings.TrimPrefix(val, " ")
+				dataLines = append(dataLines, val)
+			}
+		}
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				_, ferr := flush()
+				return ferr
+			}
+			return fmt.Errorf("read SSE stream: %w", err)
+		}
+	}
+}
+
+// ParseSSE incrementally parses an OpenAI-compatible SSE stream until data: [DONE],
+// capturing TTFT on the first non-empty delta.content or delta.reasoning and end-to-end latency on completion.
+func ParseSSE(ctx context.Context, body io.Reader, start time.Time) (Result, error) {
+	var result Result
+	var gotOutput bool
+	var sawDone bool
+
+	err := ReadSSEEvents(ctx, body, func(payload []byte) (bool, error) {
+		if strings.TrimSpace(string(payload)) == "[DONE]" {
 			sawDone = true
 			return true, nil
 		}
 
 		var chunk sseChunk
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+		if err := json.Unmarshal(payload, &chunk); err != nil {
 			return false, fmt.Errorf("decode SSE chunk: %w", err)
 		}
 		if chunk.Error != nil {
@@ -67,9 +114,9 @@ func ParseSSE(ctx context.Context, body io.Reader, start time.Time) (Result, err
 		}
 
 		for _, ch := range chunk.Choices {
-			if ch.Delta.Content != "" && !gotContent {
+			if (ch.Delta.Content != "" || ch.Delta.Reasoning != "") && !gotOutput {
 				result.TTFT = time.Since(start)
-				gotContent = true
+				gotOutput = true
 				break
 			}
 		}
@@ -79,51 +126,16 @@ func ParseSSE(ctx context.Context, body io.Reader, start time.Time) (Result, err
 			result.HasCompletionTokens = true
 		}
 		return false, nil
+	})
+	if err != nil {
+		return Result{}, err
 	}
 
-	for {
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-
-		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
-			trimmed := strings.TrimRight(line, "\r\n")
-			switch {
-			case trimmed == "":
-				if _, ferr := flushEvent(); ferr != nil {
-					return Result{}, ferr
-				}
-			case strings.HasPrefix(trimmed, ":"):
-				// SSE comment / keepalive; ignore.
-			case strings.HasPrefix(trimmed, "data:"):
-				val := strings.TrimPrefix(trimmed, "data:")
-				val = strings.TrimPrefix(val, " ")
-				dataLines = append(dataLines, val)
-			}
-		}
-
-		if sawDone {
-			break
-		}
-
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				done, ferr := flushEvent()
-				if ferr != nil {
-					return Result{}, ferr
-				}
-				if done {
-					break
-				}
-				return Result{}, errors.New("unexpected EOF before [DONE]")
-			}
-			return Result{}, fmt.Errorf("read SSE stream: %w", err)
-		}
+	if !sawDone {
+		return Result{}, errors.New("unexpected EOF before [DONE]")
 	}
-
-	if !gotContent {
-		return Result{}, errors.New("stream completed with no non-empty content delta")
+	if !gotOutput {
+		return Result{}, errors.New("stream completed with no non-empty generated delta")
 	}
 
 	result.Latency = time.Since(start)

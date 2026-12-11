@@ -79,21 +79,27 @@ func NewCerebrasClient(apiKey string, timeout time.Duration, opts ...ClientOptio
 		return nil, errors.New("base URL must not be empty")
 	}
 
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		IdleConnTimeout:     90 * time.Second,
-		MaxIdleConns:        max(100, c.maxIdleConnsPerHost),
-		MaxIdleConnsPerHost: c.maxIdleConnsPerHost,
-	}
-
-	c.httpClient = &http.Client{
-		Transport: transport,
-	}
+	c.httpClient = NewPooledHTTPClient(c.maxIdleConnsPerHost)
 	return c, nil
+}
+
+// NewPooledHTTPClient constructs an http.Client with tuned dial, TLS, and host pooling settings.
+func NewPooledHTTPClient(maxIdleConnsPerHost int) *http.Client {
+	if maxIdleConnsPerHost <= 0 {
+		maxIdleConnsPerHost = 100
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   10 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout: 10 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
+			MaxIdleConns:        max(100, maxIdleConnsPerHost),
+			MaxIdleConnsPerHost: maxIdleConnsPerHost,
+		},
+	}
 }
 
 type chatCompletionPayload struct {
@@ -156,7 +162,7 @@ func (c *CerebrasClient) CompleteStream(ctx context.Context, req ChatRequest) (s
 	defer resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return streaming.Result{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, readAPIError(resp.Body))
+		return streaming.Result{}, fmt.Errorf("HTTP %d: %s", resp.StatusCode, ReadAPIError(resp.Body))
 	}
 
 	return streaming.ParseSSE(reqCtx, resp.Body, start)
@@ -169,7 +175,8 @@ type apiErrorBody struct {
 	Message string `json:"message"`
 }
 
-func readAPIError(body io.Reader) string {
+// ReadAPIError reads up to 8 KiB from an HTTP error body and extracts a concise error message.
+func ReadAPIError(body io.Reader) string {
 	raw, err := io.ReadAll(io.LimitReader(body, maxErrorResponseSize))
 	if err != nil {
 		return fmt.Sprintf("failed reading error body: %v", err)
