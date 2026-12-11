@@ -21,27 +21,29 @@ Running `caliper run --concurrency 1,2,4 --requests 3 --max-tokens 128` prints a
 ## 3. Technical Specification
 
 ### 3.1 Terminal Format (`internal/report/terminal.go`)
-- Header:
+- Header (`RunMetadata`):
   ```text
-  CALIPER — CEREBRAS BENCHMARK
+  CALIPER — INFERENCE BENCHMARK
 
+  Backend: Cerebras
   Model: <model>
+  Protocol: OpenAI-compatible Chat Completions
   Streaming: enabled
+  Workload: Closed-loop
   ```
 - Per phase/concurrency level:
-  - Phase title (`Concurrency: <c>` or `Phase: <name> (concurrency <c>)`)
-  - `Requests`, `Successful`, `Failed` (plus `Skipped` when `Skipped > 0`), `Success rate`, `Duration`
+  - Phase title (`Concurrency: <c>` or `Phase: <name> (concurrency <c>)`) wrapped in `========================================` dividers
+  - `Configured concurrency`, `Peak in-flight requests`, `Requests`, `Successful`, `Failed` (plus `Skipped` when `Skipped > 0`), `Success rate`, `Phase duration`
   - `Request throughput: <val> req/s` (or `n/a`)
-  - `TTFT`: `Min`, `Average`, `p50`, `p95`, `Max` (or `n/a` when `HasStats == false`)
-  - `End-to-end latency`: `Min`, `Average`, `p50`, `p95`, `Max` (or `n/a` when `HasStats == false`)
-  - `ITL:          unavailable (no token-level SSE boundaries)`
-  - `Completion tokens`:
-    - When `HasUsage == true`: prints `Usage coverage: <UsageCount>/<Successful> successful requests`, `Total` (reported), `Avg/req` (across reporting requests), and `Throughput` (`<val> tok/s`)
-    - When `HasUsage == false`: prints `Completion tokens: unavailable (usage not returned)`
+  - `Completion throughput: <val> tok/s` (or `unavailable (usage not returned)`)
+  - `TTFT (<N> samples)` and `End-to-end latency (<N> samples)`: `Min`, `Average`, `p50`, `p95`, `Max` (or `n/a` when `HasStats == false`)
+  - `ITL: unavailable` + `Reason: No reliable token-level SSE boundaries.`
+  - `Completion token usage`: `Coverage` (`<UsageCount>/<Successful> successful requests`), `Total`, `Average` when `HasUsage == true`, or `Completion token usage: unavailable (usage not returned)`
   - `Errors` numbered list whenever `len(Errors) > 0`
 - Footer reflects actual run outcome:
-  - `Benchmark completed successfully.` when at least one request succeeded and `Failed == 0` and `Skipped == 0` across all phases
-  - `Benchmark completed with errors.` when any request failed, was skipped due to interruption, or zero requests succeeded
+  - `Benchmark interrupted.` + `Completed phases: X/Y`, `Completed requests: X/Y`, `Skipped requests: N` when `Interrupted == true`
+  - `Benchmark completed successfully.` when `!Interrupted`, at least one request succeeded, and `Failed == 0 && Skipped == 0`
+  - `Benchmark completed with errors.` when `!Interrupted` and any request failed or zero requests succeeded
 
 ### 3.2 CLI Exit Policy (`cmd/caliper/main.go`)
 - Always renders available summaries before exiting, even when some or all requests fail.
