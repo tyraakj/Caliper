@@ -14,26 +14,33 @@ import (
 
 // CompareConfig captures shared workload parameters for a cross-provider comparison.
 type CompareConfig struct {
-	Providers   []string `json:"providers"`
-	Prompt      string   `json:"prompt"`
-	MaxTokens   int      `json:"max_tokens"`
-	Requests    int      `json:"requests"`
-	Concurrency []int    `json:"concurrency"`
-	Timeout     string   `json:"timeout"`
-	Warmup      int      `json:"warmup"`
-	Runs        int      `json:"runs"`
+	Providers       []string `json:"providers"`
+	Prompt          string   `json:"prompt"`
+	MaxTokens       int      `json:"max_tokens"`
+	Requests        int      `json:"requests"`
+	Concurrency     []int    `json:"concurrency"`
+	Timeout         string   `json:"timeout"`
+	Retries         int      `json:"retries,omitempty"`
+	RetryMaxBackoff string   `json:"retry_max_backoff,omitempty"`
+	Warmup          int      `json:"warmup"`
+	Runs            int      `json:"runs"`
 }
 
 // RequestRecord stores one request-level observation in the JSON report.
 type RequestRecord struct {
-	Phase               string  `json:"phase"`
-	Concurrency         int     `json:"concurrency"`
-	TTFTMs              float64 `json:"ttft_ms,omitempty"`
-	LatencyMs           float64 `json:"latency_ms,omitempty"`
-	CompletionTokens    int     `json:"completion_tokens,omitempty"`
-	HasCompletionTokens bool    `json:"has_completion_tokens"`
-	Skipped             bool    `json:"skipped,omitempty"`
-	Error               string  `json:"error,omitempty"`
+	Phase                 string  `json:"phase"`
+	Concurrency           int     `json:"concurrency"`
+	TTFTMs                float64 `json:"ttft_ms,omitempty"`
+	LatencyMs             float64 `json:"latency_ms,omitempty"`
+	CompletionTokens      int     `json:"completion_tokens,omitempty"`
+	HasCompletionTokens   bool    `json:"has_completion_tokens"`
+	Attempts              int     `json:"attempts,omitempty"`
+	Retries               int     `json:"retries,omitempty"`
+	RateLimitHits         int     `json:"rate_limit_hits,omitempty"`
+	BackoffMs             float64 `json:"backoff_ms,omitempty"`
+	FirstAttemptSucceeded bool    `json:"first_attempt_succeeded,omitempty"`
+	Skipped               bool    `json:"skipped,omitempty"`
+	Error                 string  `json:"error,omitempty"`
 }
 
 // ProviderRunReport holds aggregated and request-level results for one provider in one repetition.
@@ -80,15 +87,24 @@ func RenderComparison(w io.Writer, rep CompareReport) error {
 
 	if _, err := fmt.Fprintf(
 		w,
-		"CALIPER — PROVIDER COMPARISON\n\nWorkload\n  Prompt: Shared (%d chars)\n  Max output tokens: %d\n  Requests per phase: %d\n  Concurrency: %s\n  Warmup per provider: %d\n  Runs: %d\n  Timestamp: %s\n  Note: Client-observed latency (not model-only inference latency); token counts are not directly comparable across tokenizers.\n",
+		"CALIPER — PROVIDER COMPARISON\n\nWorkload\n  Prompt: Shared (%d chars)\n  Max output tokens: %d\n  Requests per phase: %d\n  Concurrency: %s\n  Timeout: %s\n  Warmup per provider: %d\n  Runs: %d\n  Timestamp: %s\n",
 		len(rep.Workload.Prompt),
 		rep.Workload.MaxTokens,
 		rep.Workload.Requests,
 		strings.Join(concLabels, ", "),
+		fallbackString(rep.Workload.Timeout, "60s"),
 		rep.Workload.Warmup,
 		rep.Workload.Runs,
 		rep.Timestamp.Format(time.RFC3339),
 	); err != nil {
+		return err
+	}
+	if rep.Workload.Retries > 0 {
+		if _, err := fmt.Fprintf(w, "  Retries: %d (max backoff %s)\n", rep.Workload.Retries, fallbackString(rep.Workload.RetryMaxBackoff, "1m0s")); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(w, "  Note: Client-observed latency (not model-only inference latency); token counts are not directly comparable across tokenizers."); err != nil {
 		return err
 	}
 
@@ -132,7 +148,8 @@ func RenderComparison(w io.Writer, rep CompareReport) error {
 				summariesForConc[i] = findConcSummary(pr.Summaries, conc)
 			}
 
-			rows := buildComparisonRows(runProviders, summariesForConc)
+			includeRetries := rep.Workload.Retries > 0 || hasRetryMetrics(summariesForConc)
+			rows := buildComparisonRows(includeRetries, runProviders, summariesForConc)
 			for _, row := range rows {
 				line := fmt.Sprintf("%-26s", row.label)
 				for _, val := range row.values {
@@ -177,59 +194,101 @@ type comparisonRow struct {
 	values []string
 }
 
-func buildComparisonRows(providers []ProviderRunReport, summaries []*metrics.LevelSummary) []comparisonRow {
+func hasRetryMetrics(summaries []*metrics.LevelSummary) bool {
+	for _, s := range summaries {
+		if s != nil && (s.TotalRetries > 0 || s.TotalRateLimitHits > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildComparisonRows(includeRetries bool, providers []ProviderRunReport, summaries []*metrics.LevelSummary) []comparisonRow {
 	rows := []comparisonRow{
 		{label: "Model"},
 		{label: "Successful / Failed"},
 		{label: "Success rate"},
-		{label: "TTFT p50"},
-		{label: "TTFT p95"},
-		{label: "TTFT p99"},
-		{label: "E2E p50"},
-		{label: "E2E p95"},
-		{label: "E2E p99"},
-		{label: "Request throughput"},
-		{label: "Output token throughput"},
-		{label: "Usage coverage"},
-		{label: "ITL"},
 	}
+	if includeRetries {
+		rows = append(rows,
+			comparisonRow{label: "First-attempt success"},
+			comparisonRow{label: "Retries (429 hits)"},
+			comparisonRow{label: "Total backoff"},
+		)
+	}
+	rows = append(rows,
+		comparisonRow{label: "TTFT p50"},
+		comparisonRow{label: "TTFT p95"},
+		comparisonRow{label: "TTFT p99"},
+		comparisonRow{label: "E2E p50"},
+		comparisonRow{label: "E2E p95"},
+		comparisonRow{label: "E2E p99"},
+		comparisonRow{label: "Request throughput"},
+		comparisonRow{label: "Output token throughput"},
+		comparisonRow{label: "Usage coverage"},
+		comparisonRow{label: "ITL"},
+	)
 
 	for i, pr := range providers {
 		s := summaries[i]
-		rows[0].values = append(rows[0].values, pr.Model)
+		idx := 0
+		rows[idx].values = append(rows[idx].values, pr.Model)
+		idx++
+
 		if s == nil {
 			for r := 1; r < len(rows); r++ {
 				rows[r].values = append(rows[r].values, "n/a")
 			}
 			continue
 		}
-		rows[1].values = append(rows[1].values, fmt.Sprintf("%d / %d", s.Successful, s.Failed))
-		rows[2].values = append(rows[2].values, fmt.Sprintf("%.1f%%", s.SuccessRate*100.0))
-		rows[3].values = append(rows[3].values, formatStatDuration(s.TTFT, s.TTFT.P50))
-		rows[4].values = append(rows[4].values, formatStatDuration(s.TTFT, s.TTFT.P95))
-		rows[5].values = append(rows[5].values, formatStatDuration(s.TTFT, s.TTFT.P99))
-		rows[6].values = append(rows[6].values, formatStatDuration(s.EndToEnd, s.EndToEnd.P50))
-		rows[7].values = append(rows[7].values, formatStatDuration(s.EndToEnd, s.EndToEnd.P95))
-		rows[8].values = append(rows[8].values, formatStatDuration(s.EndToEnd, s.EndToEnd.P99))
+		rows[idx].values = append(rows[idx].values, fmt.Sprintf("%d / %d", s.Successful, s.Failed))
+		idx++
+		rows[idx].values = append(rows[idx].values, fmt.Sprintf("%.1f%%", s.SuccessRate*100.0))
+		idx++
+
+		if includeRetries {
+			rows[idx].values = append(rows[idx].values, fmt.Sprintf("%.1f%%", s.FirstAttemptSuccessRate*100.0))
+			idx++
+			rows[idx].values = append(rows[idx].values, fmt.Sprintf("%d (%d)", s.TotalRetries, s.TotalRateLimitHits))
+			idx++
+			rows[idx].values = append(rows[idx].values, formatDuration(s.TotalBackoffDuration))
+			idx++
+		}
+
+		rows[idx].values = append(rows[idx].values, formatStatDuration(s.TTFT, s.TTFT.P50))
+		idx++
+		rows[idx].values = append(rows[idx].values, formatStatDuration(s.TTFT, s.TTFT.P95))
+		idx++
+		rows[idx].values = append(rows[idx].values, formatStatDuration(s.TTFT, s.TTFT.P99))
+		idx++
+		rows[idx].values = append(rows[idx].values, formatStatDuration(s.EndToEnd, s.EndToEnd.P50))
+		idx++
+		rows[idx].values = append(rows[idx].values, formatStatDuration(s.EndToEnd, s.EndToEnd.P95))
+		idx++
+		rows[idx].values = append(rows[idx].values, formatStatDuration(s.EndToEnd, s.EndToEnd.P99))
+		idx++
 
 		reqTp := "n/a"
 		if s.HasRequestThroughput {
 			reqTp = fmt.Sprintf("%.2f req/s", s.RequestThroughput)
 		}
-		rows[9].values = append(rows[9].values, reqTp)
+		rows[idx].values = append(rows[idx].values, reqTp)
+		idx++
 
 		tokTp := "unavailable"
 		if s.HasCompletionTokenThroughput {
 			tokTp = fmt.Sprintf("%.2f tok/s", s.CompletionTokenThroughput)
 		}
-		rows[10].values = append(rows[10].values, tokTp)
+		rows[idx].values = append(rows[idx].values, tokTp)
+		idx++
 
 		usageCov := "unavailable"
 		if s.HasUsage {
 			usageCov = fmt.Sprintf("%d/%d", s.UsageCount, s.Successful)
 		}
-		rows[11].values = append(rows[11].values, usageCov)
-		rows[12].values = append(rows[12].values, "unavailable")
+		rows[idx].values = append(rows[idx].values, usageCov)
+		idx++
+		rows[idx].values = append(rows[idx].values, "unavailable")
 	}
 
 	return rows
