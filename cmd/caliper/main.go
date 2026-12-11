@@ -10,6 +10,8 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,21 +38,25 @@ type runConfig struct {
 	maxInFlight  int
 	queueSize    int
 	maxTokens    int
-	prompt       string
-	model        string
-	timeout      time.Duration
+	prompt          string
+	model           string
+	timeout         time.Duration
+	retries         int
+	retryMaxBackoff time.Duration
 }
 
 type compareConfig struct {
-	providers   []string
-	concurrency []int
-	requests    int
-	maxTokens   int
-	prompt      string
-	timeout     time.Duration
-	warmup      int
-	runs        int
-	outputPath  string
+	providers       []string
+	concurrency     []int
+	requests        int
+	maxTokens       int
+	prompt          string
+	timeout         time.Duration
+	retries         int
+	retryMaxBackoff time.Duration
+	warmup          int
+	runs            int
+	outputPath      string
 }
 
 type providerTarget struct {
@@ -123,16 +129,21 @@ func executeRun(ctx context.Context, args []string, lookupEnv func(string) (stri
 		return 1
 	}
 
-	reqFn := makeRequester(target.instance, target.model, cfg.prompt, cfg.maxTokens)
-
 	if cfg.mode == "open-loop" {
+		planned := int(cfg.targetRPS * cfg.duration.Seconds())
+		tracker := newProgressTracker(stderr, fmt.Sprintf("%s | Open-loop", target.instance.Name()), planned)
+		tracker.logStart(cfg.timeout, cfg.retryMaxBackoff, cfg.retries)
+		reqFn := makeRequesterWithRetries(target.instance, target.model, cfg.prompt, cfg.maxTokens, cfg.retries, cfg.retryMaxBackoff, tracker)
 		return executeOpenLoopRun(ctx, cfg, target, reqFn, stdout, stderr)
 	}
-	return executeClosedLoopRun(ctx, cfg, target, reqFn, stdout, stderr)
+	phases := buildPhases(cfg)
+	tracker := newProgressTracker(stderr, fmt.Sprintf("%s | Closed-loop", target.instance.Name()), totalPlannedRequests(phases))
+	tracker.logStart(cfg.timeout, cfg.retryMaxBackoff, cfg.retries)
+	reqFn := makeRequesterWithRetries(target.instance, target.model, cfg.prompt, cfg.maxTokens, cfg.retries, cfg.retryMaxBackoff, tracker)
+	return executeClosedLoopRun(ctx, cfg, target, phases, reqFn, stdout, stderr)
 }
 
-func executeClosedLoopRun(ctx context.Context, cfg *runConfig, target providerTarget, reqFn benchmark.Requester, stdout, stderr io.Writer) int {
-	phases := buildPhases(cfg)
+func executeClosedLoopRun(ctx context.Context, cfg *runConfig, target providerTarget, phases []benchmark.PhaseSpec, reqFn benchmark.Requester, stdout, stderr io.Writer) int {
 	phaseResults, runErr := benchmark.Run(ctx, phases, reqFn)
 	summaries := metrics.SummarizeAll(phaseResults)
 
@@ -143,6 +154,7 @@ func executeClosedLoopRun(ctx context.Context, cfg *runConfig, target providerTa
 			Model:           target.model,
 			Protocol:        target.instance.Protocol(),
 			Workload:        "Closed-loop",
+			Retries:         cfg.retries,
 			PlannedPhases:   len(phases),
 			PlannedRequests: totalPlannedRequests(phases),
 			Interrupted:     interrupted,
@@ -183,6 +195,7 @@ func executeOpenLoopRun(ctx context.Context, cfg *runConfig, target providerTarg
 		Model:       target.model,
 		Protocol:    target.instance.Protocol(),
 		Workload:    "Open-loop",
+		Retries:     cfg.retries,
 		Interrupted: runErr != nil,
 	}
 	if err := report.RenderOpenLoop(stdout, meta, summary); err != nil {
@@ -229,9 +242,11 @@ func executeCompare(ctx context.Context, args []string, lookupEnv func(string) (
 	}
 
 	if cfg.warmup > 0 {
+		fmt.Fprintf(stderr, "[caliper] compare: running warmup (%d req/provider, timeout=%s, retries=%d)...\n", cfg.warmup, cfg.timeout, cfg.retries)
 		for _, pName := range cfg.providers {
 			t := targets[pName]
-			reqFn := makeRequester(t.instance, t.model, cfg.prompt, cfg.maxTokens)
+			warmupTracker := newProgressTracker(stderr, fmt.Sprintf("Warmup | %s", t.instance.Name()), cfg.warmup)
+			reqFn := makeRequesterWithRetries(t.instance, t.model, cfg.prompt, cfg.maxTokens, cfg.retries, cfg.retryMaxBackoff, warmupTracker)
 			for i := 0; i < cfg.warmup; i++ {
 				if ctx.Err() != nil {
 					break
@@ -269,7 +284,10 @@ func executeCompare(ctx context.Context, args []string, lookupEnv func(string) (
 					Concurrency: conc,
 					Requests:    cfg.requests,
 				}
-				reqFn := makeRequester(t.instance, t.model, cfg.prompt, cfg.maxTokens)
+				label := fmt.Sprintf("Run %d/%d | %s (%s) | concurrency=%d", repIdx+1, cfg.runs, t.instance.Name(), t.model, conc)
+				tracker := newProgressTracker(stderr, label, phase.Requests)
+				tracker.logStart(cfg.timeout, cfg.retryMaxBackoff, cfg.retries)
+				reqFn := makeRequesterWithRetries(t.instance, t.model, cfg.prompt, cfg.maxTokens, cfg.retries, cfg.retryMaxBackoff, tracker)
 				pr, err := benchmark.Run(ctx, []benchmark.PhaseSpec{phase}, reqFn)
 				if len(pr) > 0 {
 					resultsByProvider[pName] = append(resultsByProvider[pName], pr...)
@@ -304,14 +322,16 @@ func executeCompare(ctx context.Context, args []string, lookupEnv func(string) (
 	rep := report.CompareReport{
 		Timestamp: time.Now().UTC(),
 		Workload: report.CompareConfig{
-			Providers:   cfg.providers,
-			Prompt:      cfg.prompt,
-			MaxTokens:   cfg.maxTokens,
-			Requests:    cfg.requests,
-			Concurrency: cfg.concurrency,
-			Timeout:     cfg.timeout.String(),
-			Warmup:      cfg.warmup,
-			Runs:        cfg.runs,
+			Providers:       cfg.providers,
+			Prompt:          cfg.prompt,
+			MaxTokens:       cfg.maxTokens,
+			Requests:        cfg.requests,
+			Concurrency:     cfg.concurrency,
+			Timeout:         cfg.timeout.String(),
+			Retries:         cfg.retries,
+			RetryMaxBackoff: cfg.retryMaxBackoff.String(),
+			Warmup:          cfg.warmup,
+			Runs:            cfg.runs,
 		},
 		Interrupted: runErr != nil,
 		Runs:        runReports,
@@ -362,7 +382,9 @@ func parseRunConfig(args []string, stderr io.Writer) (*runConfig, int, error) {
 	maxTokensFlag := fs.Int("max-tokens", 128, "maximum completion tokens per request")
 	promptFlag := fs.String("prompt", defaultPrompt, "user prompt text")
 	modelFlag := fs.String("model", "", "model ID (defaults to provider env var)")
-	timeoutFlag := fs.Duration("timeout", 60*time.Second, "per-request timeout")
+	timeoutFlag := fs.Duration("timeout", 60*time.Second, "per-attempt request timeout")
+	retriesFlag := fs.Int("retries", 0, "maximum retry attempts on transient errors (429/5xx/stream interruptions)")
+	retryMaxBackoffFlag := fs.Duration("retry-max-backoff", 60*time.Second, "maximum wait between retries")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -397,17 +419,25 @@ func parseRunConfig(args []string, stderr io.Writer) (*runConfig, int, error) {
 	if *timeoutFlag <= 0 {
 		return nil, 1, errors.New("--timeout must be greater than 0")
 	}
+	if *retriesFlag < 0 {
+		return nil, 1, errors.New("--retries must be non-negative")
+	}
+	if *retryMaxBackoffFlag <= 0 {
+		return nil, 1, errors.New("--retry-max-backoff must be greater than 0")
+	}
 	if strings.TrimSpace(*promptFlag) == "" {
 		return nil, 1, errors.New("--prompt must not be empty")
 	}
 
 	cfg := &runConfig{
-		providerName: prov,
-		mode:         mode,
-		maxTokens:    *maxTokensFlag,
-		prompt:       *promptFlag,
-		model:        strings.TrimSpace(*modelFlag),
-		timeout:      *timeoutFlag,
+		providerName:    prov,
+		mode:            mode,
+		maxTokens:       *maxTokensFlag,
+		prompt:          *promptFlag,
+		model:           strings.TrimSpace(*modelFlag),
+		timeout:         *timeoutFlag,
+		retries:         *retriesFlag,
+		retryMaxBackoff: *retryMaxBackoffFlag,
 	}
 
 	if mode == "open-loop" {
@@ -475,7 +505,9 @@ func parseCompareConfig(args []string, stderr io.Writer) (*compareConfig, int, e
 	requestsFlag := fs.Int("requests", 3, "requests per concurrency phase")
 	maxTokensFlag := fs.Int("max-tokens", 128, "maximum output tokens per request")
 	promptFlag := fs.String("prompt", defaultComparePrompt, "shared benchmark prompt")
-	timeoutFlag := fs.Duration("timeout", 60*time.Second, "per-request timeout")
+	timeoutFlag := fs.Duration("timeout", 60*time.Second, "per-attempt request timeout")
+	retriesFlag := fs.Int("retries", 0, "maximum retry attempts on transient errors (429/5xx/stream interruptions)")
+	retryMaxBackoffFlag := fs.Duration("retry-max-backoff", 60*time.Second, "maximum wait between retries")
 	warmupFlag := fs.Int("warmup", 1, "warm-up requests per provider (excluded from metrics)")
 	runsFlag := fs.Int("runs", 1, "number of comparison repetitions")
 	outputFlag := fs.String("output", "", "optional JSON report path")
@@ -509,6 +541,12 @@ func parseCompareConfig(args []string, stderr io.Writer) (*compareConfig, int, e
 	if *timeoutFlag <= 0 {
 		return nil, 1, errors.New("--timeout must be greater than 0")
 	}
+	if *retriesFlag < 0 {
+		return nil, 1, errors.New("--retries must be non-negative")
+	}
+	if *retryMaxBackoffFlag <= 0 {
+		return nil, 1, errors.New("--retry-max-backoff must be greater than 0")
+	}
 	if *warmupFlag < 0 {
 		return nil, 1, errors.New("--warmup must be non-negative")
 	}
@@ -520,15 +558,17 @@ func parseCompareConfig(args []string, stderr io.Writer) (*compareConfig, int, e
 	}
 
 	return &compareConfig{
-		providers:   providers,
-		concurrency: concLevels,
-		requests:    *requestsFlag,
-		maxTokens:   *maxTokensFlag,
-		prompt:      *promptFlag,
-		timeout:     *timeoutFlag,
-		warmup:      *warmupFlag,
-		runs:        *runsFlag,
-		outputPath:  strings.TrimSpace(*outputFlag),
+		providers:       providers,
+		concurrency:     concLevels,
+		requests:        *requestsFlag,
+		maxTokens:       *maxTokensFlag,
+		prompt:          *promptFlag,
+		timeout:         *timeoutFlag,
+		retries:         *retriesFlag,
+		retryMaxBackoff: *retryMaxBackoffFlag,
+		warmup:          *warmupFlag,
+		runs:            *runsFlag,
+		outputPath:      strings.TrimSpace(*outputFlag),
 	}, 0, nil
 }
 
@@ -605,12 +645,16 @@ func defaultCompareModel(name string) string {
 }
 
 func makeRequester(p provider.InferenceProvider, model, prompt string, maxTokens int) benchmark.Requester {
+	return makeRequesterWithRetries(p, model, prompt, maxTokens, 0, 60*time.Second, nil)
+}
+
+func makeRequesterWithRetries(p provider.InferenceProvider, model, prompt string, maxTokens, retries int, maxBackoff time.Duration, tracker *progressTracker) benchmark.Requester {
 	req := provider.CompletionRequest{
 		Model:               model,
 		Prompt:              prompt,
 		MaxCompletionTokens: maxTokens,
 	}
-	return func(reqCtx context.Context) benchmark.RequestResult {
+	baseFn := func(reqCtx context.Context) benchmark.RequestResult {
 		res, err := p.StreamCompletion(reqCtx, req)
 		if err != nil {
 			return benchmark.RequestResult{Err: err}
@@ -622,6 +666,106 @@ func makeRequester(p provider.InferenceProvider, model, prompt string, maxTokens
 			HasCompletionTokens: res.HasCompletionTokens,
 		}
 	}
+
+	var onRetry func(attempt int, delay time.Duration, err error)
+	if tracker != nil {
+		onRetry = tracker.onRetry
+	}
+	wrapped := benchmark.WithRetries(benchmark.RetryConfig{
+		MaxRetries: retries,
+		MaxBackoff: maxBackoff,
+		OnRetry:    onRetry,
+	}, baseFn)
+
+	return func(reqCtx context.Context) benchmark.RequestResult {
+		res := wrapped(reqCtx)
+		if tracker != nil {
+			tracker.recordResult(res)
+		}
+		return res
+	}
+}
+
+type progressTracker struct {
+	w          io.Writer
+	label      string
+	total      int
+	completed  atomic.Int64
+	failed     atomic.Int64
+	retries    atomic.Int64
+	rateLimits atomic.Int64
+	mu         sync.Mutex
+	lastLog    time.Time
+	lastRetry  time.Time
+}
+
+func newProgressTracker(w io.Writer, label string, total int) *progressTracker {
+	return &progressTracker{
+		w:     w,
+		label: label,
+		total: total,
+	}
+}
+
+func (p *progressTracker) logStart(timeout, maxBackoff time.Duration, retries int) {
+	if p == nil || p.w == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if retries > 0 {
+		fmt.Fprintf(p.w, "[caliper] %s: starting %d requests (timeout=%s, retries=%d, max-backoff=%s)...\n",
+			p.label, p.total, timeout, retries, maxBackoff)
+	} else {
+		fmt.Fprintf(p.w, "[caliper] %s: starting %d requests (timeout=%s)...\n", p.label, p.total, timeout)
+	}
+	p.lastLog = time.Now()
+}
+
+func (p *progressTracker) onRetry(attempt int, delay time.Duration, err error) {
+	if p == nil {
+		return
+	}
+	p.retries.Add(1)
+	var statusErr interface {
+		HTTPStatusCode() int
+	}
+	if errors.As(err, &statusErr) && statusErr.HTTPStatusCode() == 429 {
+		p.rateLimits.Add(1)
+	}
+	if p.w == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if !p.lastRetry.IsZero() && now.Sub(p.lastRetry) < 2*time.Second {
+		return
+	}
+	p.lastRetry = now
+	fmt.Fprintf(p.w, "[caliper] %s: retrying (attempt %d, waiting %s) after %v\n",
+		p.label, attempt+1, delay.Round(time.Millisecond), err)
+}
+
+func (p *progressTracker) recordResult(res benchmark.RequestResult) {
+	if p == nil || p.w == nil || res.Skipped {
+		return
+	}
+	done := p.completed.Add(1)
+	if res.Err != nil {
+		p.failed.Add(1)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	final := p.total > 0 && int(done) >= p.total
+	if !final && now.Sub(p.lastLog) < 3*time.Second && done%25 != 0 {
+		return
+	}
+	p.lastLog = now
+	okCount := done - p.failed.Load()
+	fmt.Fprintf(p.w, "[caliper] %s: %d/%d completed (ok=%d, fail=%d, retries=%d, 429=%d)\n",
+		p.label, done, p.total, okCount, p.failed.Load(), p.retries.Load(), p.rateLimits.Load())
 }
 
 func parseProviderList(raw string) ([]string, error) {
@@ -716,14 +860,23 @@ func toRequestRecords(phases []benchmark.PhaseResult) []report.RequestRecord {
 	var records []report.RequestRecord
 	for _, pr := range phases {
 		for _, r := range pr.Results {
+			retries := 0
+			if r.Attempts > 1 {
+				retries = r.Attempts - 1
+			}
 			rec := report.RequestRecord{
-				Phase:               pr.Phase.Name,
-				Concurrency:         pr.Phase.Concurrency,
-				TTFTMs:              float64(r.TTFT) / float64(time.Millisecond),
-				LatencyMs:           float64(r.Latency) / float64(time.Millisecond),
-				CompletionTokens:    r.CompletionTokens,
-				HasCompletionTokens: r.HasCompletionTokens,
-				Skipped:             r.Skipped,
+				Phase:                 pr.Phase.Name,
+				Concurrency:           pr.Phase.Concurrency,
+				TTFTMs:                float64(r.TTFT) / float64(time.Millisecond),
+				LatencyMs:             float64(r.Latency) / float64(time.Millisecond),
+				CompletionTokens:      r.CompletionTokens,
+				HasCompletionTokens:   r.HasCompletionTokens,
+				Attempts:              r.Attempts,
+				Retries:               retries,
+				RateLimitHits:         r.RateLimitHits,
+				BackoffMs:             float64(r.BackoffDuration) / float64(time.Millisecond),
+				FirstAttemptSucceeded: r.FirstAttemptSucceeded,
+				Skipped:               r.Skipped,
 			}
 			if r.Err != nil {
 				rec.Error = r.Err.Error()
@@ -735,5 +888,5 @@ func toRequestRecords(phases []benchmark.PhaseResult) []report.RequestRecord {
 }
 
 func printRootUsage(w io.Writer) {
-	fmt.Fprint(w, "Usage:\n  caliper run [flags]\n  caliper compare [flags]\n\nFlags for 'run':\n  --provider string      Inference provider: cerebras or gemini (default \"cerebras\")\n  --mode string          Scheduling mode: closed-loop or open-loop (default \"closed-loop\")\n  --concurrency string   Comma-separated concurrency levels (default \"1,2,4\")\n  --burst                Run Baseline (1) -> Burst (4) -> Recovery (1) spike workload\n  --requests int         Requests per level (default 3; defaults to 8 with --burst)\n  --target-rps float     Target arrival rate in req/s for open-loop mode\n  --duration duration    Scheduling duration for open-loop mode\n  --max-inflight int     Max active requests in open-loop mode (default 10)\n  --queue-size int       Bounded dispatch queue size in open-loop mode (default 20)\n  --max-tokens int       Max completion tokens per request (default 128)\n  --prompt string        Prompt text (optional default built-in prompt)\n  --model string         Model ID (defaults to provider env var)\n  --timeout duration     Per-request timeout (default 60s)\n\nFlags for 'compare':\n  --providers string     Comma-separated providers (default \"gemini,cerebras\")\n  --concurrency string   Comma-separated concurrency levels (default \"1,2,4\")\n  --requests int         Requests per concurrency phase (default 3)\n  --max-tokens int       Max completion tokens per request (default 128)\n  --prompt string        Shared benchmark prompt\n  --timeout duration     Per-request timeout (default 60s)\n  --warmup int           Warm-up requests per provider (default 1)\n  --runs int             Comparison repetitions (default 1)\n  --output string        Optional JSON report path\n")
+	fmt.Fprint(w, "Usage:\n  caliper run [flags]\n  caliper compare [flags]\n\nFlags for 'run':\n  --provider string            Inference provider: cerebras or gemini (default \"cerebras\")\n  --mode string                Scheduling mode: closed-loop or open-loop (default \"closed-loop\")\n  --concurrency string         Comma-separated concurrency levels (default \"1,2,4\")\n  --burst                      Run Baseline (1) -> Burst (4) -> Recovery (1) spike workload\n  --requests int               Requests per level (default 3; defaults to 8 with --burst)\n  --target-rps float           Target arrival rate in req/s for open-loop mode\n  --duration duration          Scheduling duration for open-loop mode\n  --max-inflight int           Max active requests in open-loop mode (default 10)\n  --queue-size int             Bounded dispatch queue size in open-loop mode (default 20)\n  --max-tokens int             Max completion tokens per request (default 128)\n  --prompt string              Prompt text (optional default built-in prompt)\n  --model string               Model ID (defaults to provider env var)\n  --timeout duration           Per-attempt request timeout (default 60s)\n  --retries int                Maximum retries on transient failures (default 0)\n  --retry-max-backoff duration Maximum wait between retries (default 60s)\n\nFlags for 'compare':\n  --providers string           Comma-separated providers (default \"gemini,cerebras\")\n  --concurrency string         Comma-separated concurrency levels (default \"1,2,4\")\n  --requests int               Requests per concurrency phase (default 3)\n  --max-tokens int             Max completion tokens per request (default 128)\n  --prompt string              Shared benchmark prompt\n  --timeout duration           Per-attempt request timeout (default 60s)\n  --retries int                Maximum retries on transient failures (default 0)\n  --retry-max-backoff duration Maximum wait between retries (default 60s)\n  --warmup int                 Warm-up requests per provider (default 1)\n  --runs int                   Comparison repetitions (default 1)\n  --output string              Optional JSON report path\n")
 }

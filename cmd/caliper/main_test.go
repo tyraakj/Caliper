@@ -512,3 +512,104 @@ func TestRunCLIGeminiAndCrossProviderCompare(t *testing.T) {
 		t.Fatalf("JSON runs mismatch (warmup must be excluded from measured counts): %+v", parsed.Runs)
 	}
 }
+
+func TestRunCLIAndCompareWithRetriesRecoverFrom429AndLogProgress(t *testing.T) {
+	var cerebrasCalls atomic.Int32
+	cerebrasSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := cerebrasCalls.Add(1)
+		if n == 2 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"rate limit hit"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"completion_tokens\":5}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer cerebrasSrv.Close()
+
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":5,\"totalTokenCount\":9}}\n\n")
+	}))
+	defer geminiSrv.Close()
+
+	env := envMap(map[string]string{
+		"CEREBRAS_API_KEY": "c-key",
+		"GEMINI_API_KEY":   "g-key",
+	})
+
+	// Negative retries rejected on validation.
+	var badOut, badErr bytes.Buffer
+	if code := runCLIWithOverrides(context.Background(), []string{"run", "--retries", "-1"}, env, nil, &badOut, &badErr); code != 1 {
+		t.Fatalf("expected validation error for negative --retries, got code %d", code)
+	}
+	if code := runCLIWithOverrides(context.Background(), []string{"compare", "--retry-max-backoff", "0s"}, env, nil, &badOut, &badErr); code != 1 {
+		t.Fatalf("expected validation error for zero --retry-max-backoff, got code %d", code)
+	}
+
+	var out, errBuf bytes.Buffer
+	jsonPath := filepath.Join(t.TempDir(), "compare-retries.json")
+	code := runCLIWithOverrides(context.Background(), []string{
+		"compare",
+		"--providers", "gemini,cerebras",
+		"--concurrency", "1",
+		"--requests", "2",
+		"--warmup", "1",
+		"--timeout", "5s",
+		"--retries", "2",
+		"--retry-max-backoff", "2s",
+		"--output", jsonPath,
+	}, env, map[string]string{
+		"gemini":   geminiSrv.URL,
+		"cerebras": cerebrasSrv.URL,
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("compare with retries failed code=%d, stderr=%q, out=%q", code, errBuf.String(), out.String())
+	}
+
+	// Warmup (call 1) + Request 1 hits 429 (call 2) and recovers (call 3) + Request 2 (call 4).
+	if cerebrasCalls.Load() != 4 {
+		t.Fatalf("cerebrasCalls = %d, want 4", cerebrasCalls.Load())
+	}
+
+	for _, want := range []string{
+		"Retries: 2 (max backoff 2s)",
+		"First-attempt success",
+		"50.0%",
+		"Retries (429 hits)",
+		"1 (1)",
+		"Comparison completed successfully.",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("compare output missing %q:\n%s", want, out.String())
+		}
+	}
+	if !strings.Contains(errBuf.String(), "[caliper]") || !strings.Contains(errBuf.String(), "Cerebras") {
+		t.Fatalf("expected live progress updates on stderr, got %q", errBuf.String())
+	}
+
+	rawJSON, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var parsed report.CompareReport
+	if err := json.Unmarshal(rawJSON, &parsed); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if parsed.Workload.Retries != 2 || parsed.Workload.RetryMaxBackoff != "2s" {
+		t.Fatalf("workload retry fields mismatch: %+v", parsed.Workload)
+	}
+	var retriedRecordFound bool
+	for _, r := range parsed.Runs[1].Results {
+		if r.Retries == 1 && r.RateLimitHits == 1 && r.Attempts == 2 && !r.FirstAttemptSucceeded {
+			retriedRecordFound = true
+		}
+	}
+	if !retriedRecordFound {
+		t.Fatalf("expected retried Cerebras request record in JSON, got %+v", parsed.Runs[1].Results)
+	}
+}
