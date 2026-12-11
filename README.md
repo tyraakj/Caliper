@@ -1,13 +1,13 @@
-# Caliper — Cerebras Live Benchmark Prototype (v0.1)
+# Caliper — Inference Benchmarking CLI
 
-Caliper v0.1 is a compact, zero-dependency Go CLI prototype that executes controlled streaming chat-completion benchmarks against the Cerebras Inference API (`https://api.cerebras.ai/v1/chat/completions`) and reports client-observed performance.
+Caliper is a compact, zero-dependency Go CLI for measuring client-observed streaming LLM inference latency, throughput, and workload-generator health across **Cerebras** and **Google Gemini** using both **closed-loop** and **open-loop** traffic scheduling.
 
 ## Prerequisites
 
 - Go `1.22+` (verified on `go1.27.0 windows/amd64`)
-- Environment variables (never commit credentials):
-  - `CEREBRAS_API_KEY` (required)
-  - `CEREBRAS_MODEL` (required unless `--model` is supplied)
+- Copy `.env.example` as a guide and export credentials in your shell (never commit `.env` or API keys):
+  - **Cerebras:** `CEREBRAS_API_KEY`, `CEREBRAS_MODEL` (comparison default: `gpt-oss-120b`)
+  - **Gemini:** `GEMINI_API_KEY`, `GEMINI_MODEL` (comparison default: `gemini-3.8-flash`)
 
 ## Build
 
@@ -17,53 +17,64 @@ go build -o caliper.exe ./cmd/caliper
 
 ## Usage
 
-Run sequential scaling levels (default concurrency `1,2,4`, `3` requests per level, `128` max completion tokens):
+### 1. Closed-Loop Concurrency Scaling
 
 ```powershell
-$env:CEREBRAS_API_KEY="your_api_key"
-$env:CEREBRAS_MODEL="your_available_model"
-.\caliper.exe run --concurrency 1,2,4 --requests 3 --max-tokens 128
+.\caliper.exe run --provider cerebras --concurrency 1,2,4 --requests 3 --max-tokens 128
+.\caliper.exe run --provider gemini --concurrency 1,2 --requests 3 --max-tokens 128
 ```
 
-Run the 3-phase spike workload (`Baseline 1 -> Burst 4 -> Recovery 1`; defaults to `8` requests per phase so concurrency `4` runs two full concurrent waves—note this is an observed short-run comparison, not statistical proof of backend saturation or recovery):
+### 2. Burst Spike Comparison (`Baseline 1 -> Burst 4 -> Recovery 1`)
+
+Defaults to `8` requests per phase (requires `--requests >= 4`). Note this is an observed client-side comparison, not proof of backend saturation or recovery:
 
 ```powershell
-.\caliper.exe run --burst --requests 8 --max-tokens 128
+.\caliper.exe run --provider gemini --burst --requests 8 --max-tokens 128
 ```
 
-### Flags
+### 3. Open-Loop Fixed-Rate Traffic Generation
 
-| Flag | Default | Description |
-|---|---|---|
-| `--concurrency` | `1,2,4` | Comma-separated positive concurrency levels |
-| `--burst` | `false` | Run sequential `Baseline (1) -> Burst (4) -> Recovery (1)` phases |
-| `--requests` | `3` (`8` with `--burst`) | Requests per level (`>= 4` required with `--burst`) |
-| `--max-tokens` | `128` | Sent as `max_completion_tokens` |
-| `--prompt` | built-in | User prompt text |
-| `--model` | `CEREBRAS_MODEL` | Override model ID |
-| `--timeout` | `60s` | Per-request timeout |
+Schedules requests independently of backend response latency, enforces bounded queuing and bounded in-flight execution, and measures scheduler lag, queue wait, achieved dispatch RPS, and generator saturation:
 
-## Reported Metrics & Measurement Rules
+```powershell
+.\caliper.exe run `
+  --provider gemini `
+  --mode open-loop `
+  --target-rps 2 `
+  --duration 10s `
+  --max-inflight 4 `
+  --queue-size 8 `
+  --max-tokens 128
+```
 
-- **TTFT:** Monotonic time from request dispatch to the first non-empty `choices[].delta.content`.
-- **End-to-end latency:** Monotonic time from request dispatch until `data: [DONE]`.
-- **Latency aggregation:** Min, Average, p50, p95, and Max (nearest-rank percentiles) across successful requests only.
-- **Throughput:** Computed from overall wall-clock phase duration (never summed request latencies):
-  - **Request throughput:** `successful requests / phase duration`
-  - **Completion token throughput:** `total reported completion_tokens / phase duration` (shown only when API returns usage)
-  - **Average completion tokens per request:** `total reported completion_tokens / usage-reporting requests` (with explicit usage coverage)
+### 4. Side-by-Side Provider Comparison (`gemini` vs `cerebras`)
+
+Runs shared workloads sequentially per concurrency level, executes excluded warm-ups, alternates provider order across `--runs` repetitions, and optionally writes JSON to `--output`:
+
+```powershell
+.\caliper.exe compare `
+  --providers gemini,cerebras `
+  --concurrency 1,2,4 `
+  --requests 3 `
+  --max-tokens 128 `
+  --warmup 1 `
+  --runs 1 `
+  --output compare-results.json
+```
+
+## Measurement Integrity
+
+- **TTFT:** Monotonic time from dispatch to the first non-empty generated text (`delta.content` or `delta.reasoning` for reasoning models like `gpt-oss-120b`; `candidates[0].content.parts[*].text` on Gemini).
+- **End-to-end latency:** Monotonic time from dispatch until stream completion (`[DONE]` on OpenAI/Cerebras; final `finishReason` on Gemini).
+- **Percentiles:** Nearest-rank `Min`, `Average`, `p50`, `p95`, `p99`, and `Max` across successful requests only.
+- **Throughput:** Computed from overall wall-clock phase/benchmark duration (never summed request latencies).
 - **ITL limitation:** Reported as unavailable because SSE chunks do not expose reliable token-level arrival boundaries.
-- **No automatic retries:** Failed or incomplete requests (non-2xx HTTP responses, premature `EOF`, malformed JSON, or zero `delta.content`) are recorded and surfaced in the error list. Cancelled unstarted requests are recorded as `Skipped` rather than backend errors.
+- **Generator vs. backend:** Open-loop mode tracks scheduled vs. dispatched rates (`Achieved dispatch RPS`), `Scheduler lag`, `Queue wait`, `Dropped`, and `Cancelled queued` separately from backend HTTP/stream errors, with zero automatic retries.
 
 ## Testing
 
-Run deterministic unit and local `httptest.Server` tests (never presented as live Cerebras benchmark results):
+Run all offline unit and local `httptest.Server` / `internal/mockserver` integration tests (zero external API calls):
 
 ```powershell
-go test -v ./...
+go test -count=1 -v ./...
 ```
-
-## Planned Future Work (Not Implemented in v0.1)
-
-- **Generator health telemetry:** Scheduled vs. actual dispatch time, actual request dispatch rate, queue depth, client CPU/memory, and generator scheduling delay—needed before attributing bottlenecks solely to the backend.
-- Open-loop traffic scheduling, multi-provider support, persistent benchmark history, and regression detection.
