@@ -11,6 +11,34 @@ import (
 	"time"
 )
 
+// ErrInterruptedStream indicates an SSE stream terminated before its completion marker.
+var ErrInterruptedStream = errors.New("stream interrupted")
+
+type interruptedStreamError struct {
+	msg   string
+	cause error
+}
+
+func (e interruptedStreamError) Error() string {
+	return e.msg
+}
+
+func (e interruptedStreamError) Unwrap() []error {
+	if e.cause != nil {
+		return []error{ErrInterruptedStream, e.cause}
+	}
+	return []error{ErrInterruptedStream}
+}
+
+func (e interruptedStreamError) Retryable() bool {
+	return true
+}
+
+// WrapInterruptedStream tags a truncated or dropped SSE stream error as retryable.
+func WrapInterruptedStream(msg string, cause error) error {
+	return interruptedStreamError{msg: msg, cause: cause}
+}
+
 // Result holds measurements from a completed streaming chat completion.
 type Result struct {
 	TTFT                time.Duration
@@ -83,7 +111,10 @@ func ReadSSEEvents(ctx context.Context, body io.Reader, onEvent func(payload []b
 				_, ferr := flush()
 				return ferr
 			}
-			return fmt.Errorf("read SSE stream: %w", err)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return fmt.Errorf("read SSE stream: %w", err)
+			}
+			return WrapInterruptedStream(fmt.Sprintf("read SSE stream: %v", err), err)
 		}
 	}
 }
@@ -132,7 +163,7 @@ func ParseSSE(ctx context.Context, body io.Reader, start time.Time) (Result, err
 	}
 
 	if !sawDone {
-		return Result{}, errors.New("unexpected EOF before [DONE]")
+		return Result{}, WrapInterruptedStream("unexpected EOF before [DONE]", nil)
 	}
 	if !gotOutput {
 		return Result{}, errors.New("stream completed with no non-empty generated delta")

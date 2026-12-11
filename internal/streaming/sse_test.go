@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -179,5 +180,16 @@ func TestParseSSERespectsContextCancellation(t *testing.T) {
 	_, err := ParseSSE(ctx, strings.NewReader("data: [DONE]\n\n"), time.Now())
 	if err == nil {
 		t.Fatal("expected context error, got nil")
+	}
+}
+
+func TestParseSSEInterruptedStreamIsRetryable(t *testing.T) {
+	_, err := ParseSSE(context.Background(), strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"), time.Now())
+	if !errors.Is(err, ErrInterruptedStream) {
+		t.Fatalf("expected ErrInterruptedStream, got %v", err)
+	}
+	var retryable interface{ Retryable() bool }
+	if !errors.As(err, &retryable) || !retryable.Retryable() {
+		t.Fatalf("expected interrupted stream error to be retryable, got %v", err)
 	}
 }
