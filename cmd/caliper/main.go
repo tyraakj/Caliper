@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -690,11 +689,11 @@ type progressTracker struct {
 	w          io.Writer
 	label      string
 	total      int
-	completed  atomic.Int64
-	failed     atomic.Int64
-	retries    atomic.Int64
-	rateLimits atomic.Int64
 	mu         sync.Mutex
+	completed  int
+	failed     int
+	retries    int
+	rateLimits int
 	lastLog    time.Time
 	lastRetry  time.Time
 }
@@ -726,18 +725,18 @@ func (p *progressTracker) onRetry(attempt int, delay time.Duration, err error) {
 	if p == nil {
 		return
 	}
-	p.retries.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.retries++
 	var statusErr interface {
 		HTTPStatusCode() int
 	}
 	if errors.As(err, &statusErr) && statusErr.HTTPStatusCode() == 429 {
-		p.rateLimits.Add(1)
+		p.rateLimits++
 	}
 	if p.w == nil {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := time.Now()
 	if !p.lastRetry.IsZero() && now.Sub(p.lastRetry) < 2*time.Second {
 		return
@@ -751,21 +750,21 @@ func (p *progressTracker) recordResult(res benchmark.RequestResult) {
 	if p == nil || p.w == nil || res.Skipped {
 		return
 	}
-	done := p.completed.Add(1)
-	if res.Err != nil {
-		p.failed.Add(1)
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.completed++
+	if res.Err != nil {
+		p.failed++
+	}
 	now := time.Now()
-	final := p.total > 0 && int(done) >= p.total
-	if !final && now.Sub(p.lastLog) < 3*time.Second && done%25 != 0 {
+	final := p.total > 0 && p.completed >= p.total
+	if !final && now.Sub(p.lastLog) < 3*time.Second && p.completed%25 != 0 {
 		return
 	}
 	p.lastLog = now
-	okCount := done - p.failed.Load()
+	okCount := p.completed - p.failed
 	fmt.Fprintf(p.w, "[caliper] %s: %d/%d completed (ok=%d, fail=%d, retries=%d, 429=%d)\n",
-		p.label, done, p.total, okCount, p.failed.Load(), p.retries.Load(), p.rateLimits.Load())
+		p.label, p.completed, p.total, okCount, p.failed, p.retries, p.rateLimits)
 }
 
 func parseProviderList(raw string) ([]string, error) {
