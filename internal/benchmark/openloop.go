@@ -20,18 +20,22 @@ type OpenLoopConfig struct {
 
 // ScheduledRequestResult holds full lifecycle timestamps and outcomes for one scheduled arrival.
 type ScheduledRequestResult struct {
-	ID                  int
-	ScheduledAt         time.Time
-	EnqueuedAt          time.Time
-	DispatchedAt        time.Time
-	CompletedAt         time.Time
-	TTFT                time.Duration
-	Latency             time.Duration
-	CompletionTokens    int
-	HasCompletionTokens bool
-	Dropped             bool
-	CancelledQueued     bool
-	Err                 error
+	ID                    int
+	ScheduledAt           time.Time
+	EnqueuedAt            time.Time
+	DispatchedAt          time.Time
+	CompletedAt           time.Time
+	TTFT                  time.Duration
+	Latency               time.Duration
+	CompletionTokens      int
+	HasCompletionTokens   bool
+	Attempts              int
+	RateLimitHits         int
+	BackoffDuration       time.Duration
+	FirstAttemptSucceeded bool
+	Dropped               bool
+	CancelledQueued       bool
+	Err                   error
 }
 
 // OpenLoopResult captures scheduling and execution totals from an open-loop benchmark run.
@@ -191,16 +195,20 @@ func RunOpenLoop(ctx context.Context, cfg OpenLoopConfig, reqFn Requester) (Open
 
 				resMu.Lock()
 				dispatchedResults = append(dispatchedResults, ScheduledRequestResult{
-					ID:                  job.id,
-					ScheduledAt:         job.scheduledAt,
-					EnqueuedAt:          job.enqueuedAt,
-					DispatchedAt:        dispatchedAt,
-					CompletedAt:         completedAt,
-					TTFT:                reqRes.TTFT,
-					Latency:             reqRes.Latency,
-					CompletionTokens:    reqRes.CompletionTokens,
-					HasCompletionTokens: reqRes.HasCompletionTokens,
-					Err:                 reqRes.Err,
+					ID:                    job.id,
+					ScheduledAt:           job.scheduledAt,
+					EnqueuedAt:            job.enqueuedAt,
+					DispatchedAt:          dispatchedAt,
+					CompletedAt:           completedAt,
+					TTFT:                  reqRes.TTFT,
+					Latency:               reqRes.Latency,
+					CompletionTokens:      reqRes.CompletionTokens,
+					HasCompletionTokens:   reqRes.HasCompletionTokens,
+					Attempts:              reqRes.Attempts,
+					RateLimitHits:         reqRes.RateLimitHits,
+					BackoffDuration:       reqRes.BackoffDuration,
+					FirstAttemptSucceeded: reqRes.FirstAttemptSucceeded,
+					Err:                   reqRes.Err,
 				})
 				resMu.Unlock()
 			}

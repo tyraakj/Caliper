@@ -19,12 +19,16 @@ type PhaseSpec struct {
 
 // RequestResult holds the outcome and measurements for a single request.
 type RequestResult struct {
-	TTFT                time.Duration
-	Latency             time.Duration
-	CompletionTokens    int
-	HasCompletionTokens bool
-	Skipped             bool
-	Err                 error
+	TTFT                  time.Duration
+	Latency               time.Duration
+	CompletionTokens      int
+	HasCompletionTokens   bool
+	Attempts              int
+	RateLimitHits         int
+	BackoffDuration       time.Duration
+	FirstAttemptSucceeded bool
+	Skipped               bool
+	Err                   error
 }
 
 // PhaseResult holds the overall wall-clock duration, peak achieved concurrency, and per-request results for a phase.
