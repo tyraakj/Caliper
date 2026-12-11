@@ -58,18 +58,18 @@ Running `caliper run --max-tokens 128` (with `CEREBRAS_API_KEY` and `CEREBRAS_MO
 - Reads `resp.Body` incrementally via `bufio.Reader` (`ReadString('\n')`) to handle partial TCP reads, multi-event packets, `\r\n` and `\n` endings, and lines > 64 KiB safely.
 - Ignores comment lines (`:`) and non-data fields (`event:`, `id:`, `retry:`); accumulates `data:` lines per event and flushes on blank line (and at `io.EOF`).
 - Terminates cleanly on `data: [DONE]`.
-- Decodes JSON chunks (`choices[].delta.content`, `usage.completion_tokens` as `*int`, `error.message`).
-- **TTFT:** Captured strictly on the first non-empty `choices[i].delta.content` as `time.Since(start)` (reasoning-only deltas do not trigger TTFT).
+- Decodes JSON chunks (`choices[].delta.content`, `choices[].delta.reasoning`, `usage.completion_tokens` as `*int`, `error.message`).
+- **TTFT:** Captured on the first non-empty `choices[i].delta.content` OR `choices[i].delta.reasoning` as `time.Since(start)` so reasoning models like `gpt-oss-120b` measure time to first generated output cleanly.
 - **Completion tokens:** Captured only when `usage != nil && usage.CompletionTokens != nil`.
 - **Failure cases:**
   - `io.EOF` before `[DONE]` -> error (`unexpected EOF before [DONE]`)
   - Malformed JSON or inline `"error"` object -> error
-  - `[DONE]` reached with zero non-empty `delta.content` chunks -> error (`stream completed with no non-empty content delta`)
+  - `[DONE]` reached with zero non-empty `delta.content` or `delta.reasoning` chunks -> error (`stream completed with no non-empty generated delta`)
 
 ---
 
 ## 4. Verification & Acceptance Criteria
 - `go test -v ./internal/streaming/... ./internal/client/... ./cmd/caliper/...` passes:
-  - 1-byte split-read SSE stream, CRLF/multiline `data:`, `: ping` comments, `[DONE]`, trailing `usage.completion_tokens`, missing usage, reasoning-only stream rejection, EOF before `[DONE]`, malformed JSON, inline stream error, context cancellation.
+  - 1-byte split-read SSE stream, CRLF/multiline `data:`, `: ping` comments, `[DONE]`, trailing `usage.completion_tokens`, missing usage, reasoning-delta TTFT capture, EOF before `[DONE]`, malformed JSON, inline stream error, context cancellation.
   - Client request headers/payload check, non-2xx JSON and plain-text error parsing, timeout enforcement, single-attempt (no retry on `429`/`5xx`).
 - Live smoke check (when `CEREBRAS_API_KEY` & `CEREBRAS_MODEL` are set): `caliper run --max-tokens 128` streams one real response and prints valid TTFT and latency.

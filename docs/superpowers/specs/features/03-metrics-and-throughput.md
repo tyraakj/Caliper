@@ -25,9 +25,9 @@ For every completed concurrency level or phase, `caliper` computes:
 ## 3. Technical Specification
 
 ### 3.1 Summary Model (`internal/metrics/metrics.go`)
-- `LatencyStats{HasStats bool, Min, Average, P50, P95, Max time.Duration}`
+- `LatencyStats{HasStats bool, SampleCount int, Min, Average, P50, P95, Max time.Duration}`
 - `LevelSummary`:
-  - `PhaseName`, `Concurrency`, `Duration` (overall wall-clock phase duration)
+  - `PhaseName`, `Concurrency`, `PeakInFlight`, `Duration` (overall wall-clock phase duration)
   - `TotalRequests`, `Attempted` (`Successful + Failed`), `Successful`, `Failed`, `Skipped`, `SuccessRate` (`float64(Successful) / float64(Attempted)` when `Attempted > 0`)
   - `RequestThroughput`, `HasRequestThroughput` (`float64(Successful) / Duration.Seconds()` when `Duration > 0`)
   - `TTFT`, `EndToEnd` (`LatencyStats`)
