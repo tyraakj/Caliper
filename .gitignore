@@ -1,1 +1,4 @@
 *.exe
+.env
+.env.*
+!.env.example
