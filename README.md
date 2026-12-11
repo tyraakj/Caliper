@@ -74,6 +74,15 @@ go build -o caliper.exe ./cmd/caliper
 | Token usage | Completion-token usage and usage coverage reported by the provider. |
 | Generator health *(open-loop)* | Scheduled arrivals, enqueued/dispatched/dropped/cancelled-queued counts, achieved dispatch RPS, scheduler lag, average queue wait, and max queue depth. |
 
+### Understanding latency percentiles
+
+- **Mean (average):** Arithmetic average latency across successful requests.
+- **p50:** Median latency; 50% of observed successful requests completed at or below this value.
+- **p95:** 95% of observed successful requests completed at or below this value.
+- **p99:** 99% of observed successful requests completed at or below this value.
+
+Caliper computes percentiles using nearest-rank over observed successful samples (`ceil(p/100 * N)`). Percentile usefulness depends heavily on sample size—with small sample counts (`N = 3`), p95 and p99 both land on the highest observed sample.
+
 ### What about ITL?
 
 Inter-token latency (ITL) requires reliable timing information for individual generated tokens.
@@ -117,7 +126,7 @@ The following side-by-side results come from a real live benchmark run on **Dece
 | Workload | Closed-loop |
 | Prompt | `Explain how a bounded worker pool handles backpressure.` |
 
-### Concurrency = 1
+### Measured results — Concurrency = 1 (3 samples per provider)
 
 | Metric | Gemini | Cerebras |
 |---|---:|---:|
@@ -129,7 +138,14 @@ The following side-by-side results come from a real live benchmark run on **Dece
 | Completion throughput | 108.18 tok/s | 254.13 tok/s |
 | Average completion tokens | 124 | 128 |
 
-### Concurrency = 2
+| Provider / metric (ms, N = 3) | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| Gemini TTFT | 764.81 | 992.68 | 992.68 |
+| Gemini E2E | 1,048.64 | 1,361.34 | 1,361.34 |
+| Cerebras TTFT | 493.91 | 525.61 | 525.61 |
+| Cerebras E2E | 493.91 | 525.61 | 525.61 |
+
+### Measured results — Concurrency = 2 (Gemini: 3 samples, Cerebras: 1 sample, 2 failed)
 
 | Metric | Gemini | Cerebras |
 |---|---:|---:|
@@ -140,6 +156,15 @@ The following side-by-side results come from a real live benchmark run on **Dece
 | Average E2E latency (successful samples) | 1,757 ms | 514 ms |
 | Peak in-flight requests | 2 | 2 |
 
+| Provider / metric (ms) | Samples | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| Gemini TTFT | 3 | 1,210.48 | 1,949.69 | 1,949.69 |
+| Gemini E2E | 3 | 1,697.42 | 2,355.72 | 2,355.72 |
+| Cerebras TTFT | 1 | 446.97 | 446.97 | 446.97 |
+| Cerebras E2E | 1 | 514.13 | 514.13 | 514.13 |
+
+> **Sample-size caveat:** This is an initial validation run with three measured requests per provider at each concurrency level (and only **1 successful sample** for Cerebras at concurrency 2 due to HTTP 429 rate limits). The reported p95 and p99 values are included for completeness, but should not be interpreted as statistically stable tail-latency estimates. Larger runs are needed for meaningful percentile comparisons.
+
 Cerebras returned HTTP 429 errors for two requests:
 
 ```text
@@ -148,18 +173,15 @@ HTTP 429: Requests per minute limit exceeded - too many requests sent.
 
 These failures are included in the benchmark results rather than being silently discarded.
 
-### Initial observations
+### Interpretation
 
 In this particular run:
 
-- Cerebras showed lower average TTFT and E2E latency at concurrency 1.
-- Cerebras also reported higher request and completion throughput at concurrency 1.
-- Gemini completed all requests at both tested concurrency levels.
-- Cerebras encountered rate-limit errors at concurrency 2.
+- Cerebras showed lower TTFT and E2E latency and higher request/completion throughput than Gemini at concurrency 1 under this prompt and token budget—this does **not** establish that Cerebras is universally faster across all workloads or models.
+- Gemini completed all requests (`3/3`) at both tested concurrency levels.
+- Cerebras encountered `HTTP 429` rate-limit errors on `2/3` requests at concurrency 2, indicating that the workload hit a provider-side requests-per-minute limit rather than establishing a model-capacity ceiling.
 
-The Cerebras failures indicate that the tested workload encountered a provider-side request-rate limit. They do **not** establish that the model or inference infrastructure cannot handle concurrency 2.
-
-These results are an initial measurement, not a definitive provider ranking. The run used only three requests per concurrency level and one benchmark repetition. More repetitions, larger samples, and controlled rate-limit conditions are needed before drawing broader conclusions.
+These results are an initial observation, not a definitive provider ranking. Larger samples, more repetitions, and controlled rate-limit headroom are needed before drawing broader conclusions.
 
 ## Example JSON report
 
