@@ -1,80 +1,242 @@
-# Caliper — Inference Benchmarking CLI
+# Caliper
 
-Caliper is a compact, zero-dependency Go CLI for measuring client-observed streaming LLM inference latency, throughput, and workload-generator health across **Cerebras** and **Google Gemini** using both **closed-loop** and **open-loop** traffic scheduling.
+**A CLI for benchmarking streaming LLM inference APIs.**
 
-## Prerequisites
+Caliper measures how inference providers respond to controlled workloads, capturing request latency, streaming responsiveness, throughput, concurrency behaviour, generator health, and failures.
 
-- Go `1.22+` (verified on `go1.27.0 windows/amd64`)
-- Copy `.env.example` as a guide and export credentials in your shell (never commit `.env` or API keys):
-  - **Cerebras:** `CEREBRAS_API_KEY`, `CEREBRAS_MODEL` (comparison default: `gpt-oss-120b`)
-  - **Gemini:** `GEMINI_API_KEY`, `GEMINI_MODEL` (comparison default: `gemini-3.8-flash`)
+It supports provider-specific streaming protocols, so you can benchmark different inference APIs through a consistent measurement pipeline without assuming that every provider exposes streaming in exactly the same way.
 
-## Build
+## Why Caliper?
+
+A single response-time number doesn't tell you much about an inference backend.
+
+For streaming workloads, you want to understand:
+
+- How long does the first generated content take to arrive?
+- How long does the complete response take?
+- How does latency change as concurrency increases or under fixed-rate open-loop arrivals?
+- How many requests complete successfully?
+- What happens when the provider starts rejecting requests?
+- How much generated output does the system deliver over time?
+
+Caliper captures these measurements in a repeatable benchmark run and exports structured JSON results for further analysis.
+
+## Supported providers
+
+| Provider | Model used in benchmark | Streaming protocol |
+|---|---|---|
+| Google Gemini | `gemini-3.5-flash-lite` | Gemini `generateContent` SSE |
+| Cerebras | `gpt-oss-120b` | OpenAI-compatible Chat Completions SSE |
+
+Each provider has its own adapter for request construction, authentication, response handling, and stream parsing.
+
+## Quick start
+
+### Prerequisites & build
+
+- Go `1.22+` (verified on `go1.27.0 windows/amd64`, zero external dependencies)
+- Copy `.env.example` as a reference and set your credentials in your environment (never commit `.env` or API keys):
+  - `GEMINI_API_KEY`, `GEMINI_MODEL`
+  - `CEREBRAS_API_KEY`, `CEREBRAS_MODEL`
 
 ```powershell
 go build -o caliper.exe ./cmd/caliper
 ```
 
-## Usage
-
-### 1. Closed-Loop Concurrency Scaling
+### Run commands
 
 ```powershell
-.\caliper.exe run --provider cerebras --concurrency 1,2,4 --requests 3 --max-tokens 128
+# Closed-loop concurrency scaling
 .\caliper.exe run --provider gemini --concurrency 1,2 --requests 3 --max-tokens 128
+.\caliper.exe run --provider cerebras --concurrency 1 --requests 1 --max-tokens 128
+
+# Closed-loop burst spike (Baseline 1 -> Burst 4 -> Recovery 1)
+.\caliper.exe run --provider gemini --burst --requests 4 --max-tokens 128
+
+# Open-loop fixed-rate scheduling
+.\caliper.exe run --provider gemini --mode open-loop --target-rps 1 --duration 10s --max-inflight 3 --queue-size 5 --max-tokens 128
+
+# Side-by-side comparison with JSON export
+.\caliper.exe compare --providers gemini,cerebras --concurrency 1,2 --requests 3 --max-tokens 128 --warmup 1 --runs 1 --output compare-results.json
 ```
 
-### 2. Burst Spike Comparison (`Baseline 1 -> Burst 4 -> Recovery 1`)
+## What Caliper measures
 
-Defaults to `8` requests per phase (requires `--requests >= 4`). Note this is an observed client-side comparison, not proof of backend saturation or recovery:
+| Metric | Description |
+|---|---|
+| TTFT | Time from request start until the first non-empty generated text (`delta.content` / `delta.reasoning` on Cerebras, `candidates[0].content.parts[*].text` on Gemini). |
+| E2E latency | Time from request start until the stream completes (`[DONE]` on Cerebras, `finishReason` on Gemini). |
+| Request throughput | Successful requests divided by overall benchmark phase wall-clock duration. |
+| Completion throughput | API-reported completion tokens divided by benchmark phase duration. |
+| Success rate | Successful requests as a proportion of attempted requests. |
+| Peak in-flight requests | Maximum number of requests executing simultaneously. |
+| Latency percentiles | Min, average, p50, p95, p99, and maximum latency across successful samples. |
+| Token usage | Completion-token usage and usage coverage reported by the provider. |
+| Generator health *(open-loop)* | Scheduled arrivals, enqueued/dispatched/dropped/cancelled-queued counts, achieved dispatch RPS, scheduler lag, average queue wait, and max queue depth. |
 
-```powershell
-.\caliper.exe run --provider gemini --burst --requests 8 --max-tokens 128
+### What about ITL?
+
+Inter-token latency (ITL) requires reliable timing information for individual generated tokens.
+
+SSE event boundaries do not necessarily correspond to individual token boundaries. Caliper therefore does not fabricate ITL measurements when the provider's stream does not expose reliable token-level timing.
+
+## Benchmark execution
+
+Caliper supports both **closed-loop** and **open-loop** execution through a shared measurement pipeline:
+
+- **Closed-loop (`--mode closed-loop`, `--burst`, `compare`):** Bounded worker slots pull the next request only when a previous request finishes, letting you observe scaling across concurrency levels (`1, 2, 4`) or burst phases (`Baseline 1 -> Burst 4 -> Recovery 1`).
+- **Open-loop (`--mode open-loop`):** A fixed-rate scheduler dispatches arrivals at `--target-rps` over `--duration` independently of backend response latency, using a bounded `--queue-size` and `--max-inflight` worker pool while reporting scheduler lag, queue wait, and generator saturation warnings.
+
+The benchmark report captures:
+
+- Provider and model information
+- Streaming protocol and workload mode
+- Request count, concurrency levels, or open-loop arrival targets
+- Warmup configuration (for `compare`)
+- Phase-level aggregate metrics and generator-health telemetry
+- Individual request results (in JSON output)
+- Provider errors, dropped arrivals, skipped/cancelled requests, and interruption state
+
+Comparison results can be exported as JSON for inspection and further analysis.
+
+## Benchmark results
+
+The following side-by-side results come from a real live benchmark run on **December 11, 2026** (`compare-results.json`).
+
+### Configuration
+
+| Parameter | Value |
+|---|---|
+| Providers | Gemini (`gemini-3.5-flash-lite`), Cerebras (`gpt-oss-120b`) |
+| Requests per concurrency level | 3 |
+| Concurrency levels | 1, 2 |
+| Maximum completion tokens | 128 |
+| Request timeout | 60 seconds |
+| Warmup requests | 1 per provider |
+| Benchmark repetitions | 1 |
+| Workload | Closed-loop |
+| Prompt | `Explain how a bounded worker pool handles backpressure.` |
+
+### Concurrency = 1
+
+| Metric | Gemini | Cerebras |
+|---|---:|---:|
+| Successful requests | 3/3 | 3/3 |
+| Success rate | 100% | 100% |
+| Average TTFT | 829 ms | 484 ms |
+| Average E2E latency | 1,146 ms | 504 ms |
+| Request throughput | 0.87 req/s | 1.99 req/s |
+| Completion throughput | 108.18 tok/s | 254.13 tok/s |
+| Average completion tokens | 124 | 128 |
+
+### Concurrency = 2
+
+| Metric | Gemini | Cerebras |
+|---|---:|---:|
+| Successful requests | 3/3 | 1/3 |
+| Failed requests | 0 | 2 |
+| Success rate | 100% | 33.3% |
+| Average TTFT (successful samples) | 1,365 ms | 447 ms |
+| Average E2E latency (successful samples) | 1,757 ms | 514 ms |
+| Peak in-flight requests | 2 | 2 |
+
+Cerebras returned HTTP 429 errors for two requests:
+
+```text
+HTTP 429: Requests per minute limit exceeded - too many requests sent.
 ```
 
-### 3. Open-Loop Fixed-Rate Traffic Generation
+These failures are included in the benchmark results rather than being silently discarded.
 
-Schedules requests independently of backend response latency, enforces bounded queuing and bounded in-flight execution, and measures scheduler lag, queue wait, achieved dispatch RPS, and generator saturation:
+### Initial observations
 
-```powershell
-.\caliper.exe run `
-  --provider gemini `
-  --mode open-loop `
-  --target-rps 2 `
-  --duration 10s `
-  --max-inflight 4 `
-  --queue-size 8 `
-  --max-tokens 128
+In this particular run:
+
+- Cerebras showed lower average TTFT and E2E latency at concurrency 1.
+- Cerebras also reported higher request and completion throughput at concurrency 1.
+- Gemini completed all requests at both tested concurrency levels.
+- Cerebras encountered rate-limit errors at concurrency 2.
+
+The Cerebras failures indicate that the tested workload encountered a provider-side request-rate limit. They do **not** establish that the model or inference infrastructure cannot handle concurrency 2.
+
+These results are an initial measurement, not a definitive provider ranking. The run used only three requests per concurrency level and one benchmark repetition. More repetitions, larger samples, and controlled rate-limit conditions are needed before drawing broader conclusions.
+
+## Example JSON report
+
+`caliper compare --output <file>` exports structured benchmark data containing the timestamp, workload configuration, interruption status, provider metadata, phase summaries, request-level measurements, and errors.
+
+A simplified view of the top-level structure:
+
+```json
+{
+  "timestamp": "2026-12-11T11:30:06.1560527Z",
+  "workload": {
+    "providers": ["gemini", "cerebras"],
+    "prompt": "Explain how a bounded worker pool handles backpressure.",
+    "max_tokens": 128,
+    "requests": 3,
+    "concurrency": [1, 2],
+    "timeout": "1m0s",
+    "warmup": 1,
+    "runs": 1
+  },
+  "interrupted": false,
+  "runs": [
+    {
+      "run": 1,
+      "provider": "Gemini",
+      "model": "gemini-3.5-flash-lite",
+      "protocol": "Gemini generateContent SSE",
+      "summaries": ["..."],
+      "results": ["..."]
+    }
+  ]
+}
 ```
 
-### 4. Side-by-Side Provider Comparison (`gemini` vs `cerebras`)
+The complete report retains individual request observations and provider errors, allowing results to be examined beyond the aggregate terminal summary.
 
-Runs shared workloads sequentially per concurrency level, executes excluded warm-ups, alternates provider order across `--runs` repetitions, and optionally writes JSON to `--output`:
+## Design considerations
 
-```powershell
-.\caliper.exe compare `
-  --providers gemini,cerebras `
-  --concurrency 1,2,4 `
-  --requests 3 `
-  --max-tokens 128 `
-  --warmup 1 `
-  --runs 1 `
-  --output compare-results.json
-```
+A few measurement choices are intentional:
 
-## Measurement Integrity
-
-- **TTFT:** Monotonic time from dispatch to the first non-empty generated text (`delta.content` or `delta.reasoning` for reasoning models like `gpt-oss-120b`; `candidates[0].content.parts[*].text` on Gemini).
-- **End-to-end latency:** Monotonic time from dispatch until stream completion (`[DONE]` on OpenAI/Cerebras; final `finishReason` on Gemini).
-- **Percentiles:** Nearest-rank `Min`, `Average`, `p50`, `p95`, `p99`, and `Max` across successful requests only.
-- **Throughput:** Computed from overall wall-clock phase/benchmark duration (never summed request latencies).
-- **ITL limitation:** Reported as unavailable because SSE chunks do not expose reliable token-level arrival boundaries.
-- **Generator vs. backend:** Open-loop mode tracks scheduled vs. dispatched rates (`Achieved dispatch RPS`), `Scheduler lag`, `Queue wait`, `Dropped`, and `Cancelled queued` separately from backend HTTP/stream errors, with zero automatic retries.
+- **Provider-specific adapters:** Native streaming protocols are handled independently instead of forcing every provider through an assumed identical response format.
+- **Real stream measurements:** TTFT and E2E are measured monotonically from request dispatch and received stream data, with zero automatic retries.
+- **Explicit failures:** HTTP errors, incomplete streams, dropped arrivals, and cancelled requests remain visible in the report.
+- **Honest metrics:** ITL is marked unavailable when token-level timing cannot be established reliably, and token counts are never mixed across providers' tokenizers.
+- **Structured output:** JSON reports preserve request-level data for repeatable analysis.
 
 ## Testing
 
-Run all offline unit and local `httptest.Server` / `internal/mockserver` integration tests (zero external API calls):
+Offline unit and local streaming mock-server tests run with zero external API calls:
 
 ```powershell
 go test -count=1 -v ./...
 ```
+
+## Current scope
+
+Caliper currently supports streaming inference benchmarks using Gemini and Cerebras adapters, closed-loop concurrency scaling, burst spike phases, fixed-rate open-loop traffic generation with generator-health telemetry, side-by-side provider comparison, and JSON reporting.
+
+It is designed to make inference behaviour observable under controlled workloads, not to claim that a small benchmark predicts production performance.
+
+## Future directions
+
+Potential extensions include:
+
+- Poisson and variable arrival patterns for open-loop traffic
+- More inference provider adapters
+- Persistent benchmark history and automated regression detection
+- Longer-running and repeated benchmark sessions
+- More detailed streaming and token-level measurements where supported
+- Workload profiles for RAG and multi-step AI applications
+
+## Contributing
+
+Contributions, provider adapters, benchmark scenarios, and measurement improvements are welcome.
+
+If you're working on inference infrastructure or have ideas for better ways to measure streaming performance, feel free to open an issue or start a discussion.
+
+---
+
+**Caliper — measure the behaviour behind the response.**
