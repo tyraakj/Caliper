@@ -166,13 +166,8 @@ func RenderComparison(w io.Writer, rep CompareReport) error {
 			for i, pr := range runProviders {
 				s := summariesForConc[i]
 				if s != nil && len(s.Errors) > 0 {
-					if _, err := fmt.Fprintf(w, "Errors (%s):\n", pr.Provider); err != nil {
+					if err := renderErrorList(w, fmt.Sprintf("Errors (%s):", pr.Provider), s.Errors); err != nil {
 						return err
-					}
-					for idx, e := range s.Errors {
-						if _, err := fmt.Fprintf(w, "  %d. %s\n", idx+1, e); err != nil {
-							return err
-						}
 					}
 				}
 			}

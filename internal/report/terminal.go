@@ -185,17 +185,7 @@ func renderLevel(w io.Writer, configuredRetries int, s metrics.LevelSummary) err
 		return err
 	}
 
-	if len(s.Errors) > 0 {
-		if _, err := fmt.Fprintln(w, "\nErrors"); err != nil {
-			return err
-		}
-		for i, errMsg := range s.Errors {
-			if _, err := fmt.Fprintf(w, "  %d. %s\n", i+1, errMsg); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return renderErrorList(w, "\nErrors", s.Errors)
 }
 
 func renderLatencyBlock(w io.Writer, title string, stats metrics.LatencyStats) error {
@@ -387,15 +377,8 @@ func RenderOpenLoop(w io.Writer, meta RunMetadata, s metrics.OpenLoopSummary) er
 		}
 	}
 
-	if len(s.Errors) > 0 {
-		if _, err := fmt.Fprintln(w, "\nErrors"); err != nil {
-			return err
-		}
-		for i, errMsg := range s.Errors {
-			if _, err := fmt.Fprintf(w, "  %d. %s\n", i+1, errMsg); err != nil {
-				return err
-			}
-		}
+	if err := renderErrorList(w, "\nErrors", s.Errors); err != nil {
+		return err
 	}
 
 	if _, err := fmt.Fprintf(w, "\n%s\n", divider); err != nil {
@@ -426,4 +409,33 @@ func formatStatDuration(stats metrics.LatencyStats, d time.Duration) string {
 		return "n/a"
 	}
 	return formatDuration(d)
+}
+
+func renderErrorList(w io.Writer, heading string, errs []string) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintln(w, heading); err != nil {
+		return err
+	}
+	order := make([]string, 0, len(errs))
+	counts := make(map[string]int, len(errs))
+	for _, msg := range errs {
+		if counts[msg] == 0 {
+			order = append(order, msg)
+		}
+		counts[msg]++
+	}
+	for i, msg := range order {
+		if counts[msg] > 1 {
+			if _, err := fmt.Fprintf(w, "  %d. %s (x%d)\n", i+1, msg, counts[msg]); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintf(w, "  %d. %s\n", i+1, msg); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

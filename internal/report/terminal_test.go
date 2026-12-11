@@ -357,3 +357,38 @@ func TestRenderIncludesRetryTelemetryWhenConfiguredOrTriggered(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderDeduplicatesRepeatedErrorsWithCounts(t *testing.T) {
+	var buf bytes.Buffer
+	meta := RunMetadata{
+		Backend:         "Cerebras",
+		Model:           "gpt-oss-120b",
+		Protocol:        "OpenAI-compatible Chat Completions",
+		Workload:        "Closed-loop",
+		PlannedPhases:   1,
+		PlannedRequests: 4,
+	}
+	summaries := []metrics.LevelSummary{
+		{
+			PhaseName:     "Concurrency: 2",
+			Concurrency:   2,
+			TotalRequests: 4,
+			Attempted:     4,
+			Failed:        4,
+			Errors: []string{
+				"HTTP 429: limit",
+				"HTTP 429: limit",
+				"HTTP 502: gateway",
+				"HTTP 429: limit",
+			},
+		},
+	}
+
+	if err := Render(&buf, meta, summaries); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "  1. HTTP 429: limit (x3)") || !strings.Contains(out, "  2. HTTP 502: gateway\n") {
+		t.Fatalf("expected deduplicated errors with count, got:\n%s", out)
+	}
+}
