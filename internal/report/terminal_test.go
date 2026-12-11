@@ -308,3 +308,52 @@ func TestRenderOpenLoopIncludesTrafficGeneratorHealthAndWarning(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderIncludesRetryTelemetryWhenConfiguredOrTriggered(t *testing.T) {
+	var buf bytes.Buffer
+	meta := RunMetadata{
+		Backend:         "Cerebras",
+		Model:           "gpt-oss-120b",
+		Protocol:        "OpenAI-compatible Chat Completions",
+		Workload:        "Closed-loop",
+		Retries:         3,
+		PlannedPhases:   1,
+		PlannedRequests: 2,
+	}
+	summaries := []metrics.LevelSummary{
+		{
+			PhaseName:               "Concurrency: 2",
+			Concurrency:             2,
+			PeakInFlight:            2,
+			Duration:                1500 * time.Millisecond,
+			TotalRequests:           2,
+			Attempted:               2,
+			Successful:              2,
+			SuccessRate:             1.0,
+			FirstAttemptSuccessful:  1,
+			FirstAttemptSuccessRate: 0.5,
+			TotalRetries:            2,
+			TotalRateLimitHits:      2,
+			TotalBackoffDuration:    1200 * time.Millisecond,
+			RequestThroughput:       2.0 / 1.5,
+			HasRequestThroughput:    true,
+			TTFT:                    metrics.LatencyStats{HasStats: true, SampleCount: 2, Min: 20 * time.Millisecond, Average: 25 * time.Millisecond, P50: 25 * time.Millisecond, P95: 30 * time.Millisecond, Max: 30 * time.Millisecond},
+			EndToEnd:                metrics.LatencyStats{HasStats: true, SampleCount: 2, Min: 50 * time.Millisecond, Average: 60 * time.Millisecond, P50: 60 * time.Millisecond, P95: 70 * time.Millisecond, Max: 70 * time.Millisecond},
+		},
+	}
+
+	if err := Render(&buf, meta, summaries); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Max retries: 3",
+		"First-attempt success:    50.0%",
+		"Retries / HTTP 429 hits:  2 (2 rate-limited)",
+		"Total retry backoff:      1200.00 ms",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("report missing retry telemetry %q:\n%s", want, out)
+		}
+	}
+}

@@ -17,6 +17,7 @@ type RunMetadata struct {
 	Model           string
 	Protocol        string
 	Workload        string
+	Retries         int
 	PlannedPhases   int
 	PlannedRequests int
 	Interrupted     bool
@@ -38,6 +39,11 @@ func Render(w io.Writer, meta RunMetadata, summaries []metrics.LevelSummary) err
 	); err != nil {
 		return err
 	}
+	if meta.Retries > 0 {
+		if _, err := fmt.Fprintf(w, "Max retries: %d\n", meta.Retries); err != nil {
+			return err
+		}
+	}
 
 	var totalSuccessful, totalFailed, totalSkipped, completedPhases, completedRequests int
 	for _, s := range summaries {
@@ -48,7 +54,7 @@ func Render(w io.Writer, meta RunMetadata, summaries []metrics.LevelSummary) err
 		if s.Skipped == 0 {
 			completedPhases++
 		}
-		if err := renderLevel(w, s); err != nil {
+		if err := renderLevel(w, meta.Retries, s); err != nil {
 			return err
 		}
 	}
@@ -90,7 +96,7 @@ func Render(w io.Writer, meta RunMetadata, summaries []metrics.LevelSummary) err
 	return err
 }
 
-func renderLevel(w io.Writer, s metrics.LevelSummary) error {
+func renderLevel(w io.Writer, configuredRetries int, s metrics.LevelSummary) error {
 	header := s.PhaseName
 	if !strings.HasPrefix(header, "Concurrency:") {
 		header = fmt.Sprintf("Phase: %s (concurrency %d)", s.PhaseName, s.Concurrency)
@@ -119,8 +125,26 @@ func renderLevel(w io.Writer, s metrics.LevelSummary) error {
 
 	if _, err := fmt.Fprintf(
 		w,
-		"Success rate:             %.1f%%\nPhase duration:           %s\n",
+		"Success rate:             %.1f%%\n",
 		s.SuccessRate*100.0,
+	); err != nil {
+		return err
+	}
+	if configuredRetries > 0 || s.TotalRetries > 0 || s.TotalRateLimitHits > 0 {
+		if _, err := fmt.Fprintf(
+			w,
+			"First-attempt success:    %.1f%%\nRetries / HTTP 429 hits:  %d (%d rate-limited)\nTotal retry backoff:      %s\n",
+			s.FirstAttemptSuccessRate*100.0,
+			s.TotalRetries,
+			s.TotalRateLimitHits,
+			formatDuration(s.TotalBackoffDuration),
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(
+		w,
+		"Phase duration:           %s\n",
 		formatDuration(s.Duration),
 	); err != nil {
 		return err
@@ -277,6 +301,18 @@ func RenderOpenLoop(w io.Writer, meta RunMetadata, s metrics.OpenLoopSummary) er
 		s.MaxInFlight,
 	); err != nil {
 		return err
+	}
+	if meta.Retries > 0 || s.TotalRetries > 0 || s.TotalRateLimitHits > 0 {
+		if _, err := fmt.Fprintf(
+			w,
+			"First-attempt success:    %.1f%%\nRetries / HTTP 429 hits:  %d (%d rate-limited)\nTotal retry backoff:      %s\n",
+			s.FirstAttemptSuccessRate*100.0,
+			s.TotalRetries,
+			s.TotalRateLimitHits,
+			formatDuration(s.TotalBackoffDuration),
+		); err != nil {
+			return err
+		}
 	}
 
 	if s.HasRequestThroughput {
