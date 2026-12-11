@@ -40,6 +40,14 @@ Each provider has its own adapter for request construction, authentication, resp
   - `CEREBRAS_API_KEY`, `CEREBRAS_MODEL`
 
 ```powershell
+Copy-Item .env.example .env
+# Add your API keys to .env, then load them into the current PowerShell session:
+Get-Content .env | ForEach-Object {
+  if ($_ -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
+    [Environment]::SetEnvironmentVariable($matches[1].Trim(), $matches[2].Trim().Trim('"').Trim("'"), 'Process')
+  }
+}
+
 go build -o caliper.exe ./cmd/caliper
 ```
 
@@ -201,11 +209,45 @@ These failures are included in the benchmark results rather than being silently 
 
 </details>
 
+<details>
+<summary>Additional live Gemini validation runs (open-loop 1 RPS and burst 1 → 4 → 1)</summary>
+
+#### Gemini open-loop run (`1 RPS`, `10s`)
+
+```powershell
+.\caliper.exe run --provider gemini --mode open-loop --target-rps 1 --duration 10s --max-inflight 3 --queue-size 5 --max-tokens 128
+```
+
+- **Model & protocol:** `gemini-3.5-flash-lite` (`Gemini generateContent SSE`)
+- **Duration:** Scheduling `10000.20 ms` | Benchmark `10000.20 ms`
+- **Limits:** Max in-flight `3` | Queue capacity `5`
+- **Traffic generation:** Scheduled `10` | Enqueued `10` | Dispatched `10` | Dropped `0` | Cancelled queued `0`
+- **Execution:** `10/10` successful (`100.0%`), `0` failed, peak in-flight `3`
+- **Throughput:** Request `1.00 req/s` | Completion `124.00 tok/s` (`1240` total, `124.0` avg, `10/10` usage coverage)
+- **Generator health:** Achieved dispatch `1.00 RPS` | Avg scheduler lag `15.88 ms` (`p50`: `0.67 ms`, `p95`: `114.76 ms`, `Max`: `114.76 ms`) | Avg queue wait `12.16 ms` | Max queue depth `1`
+- **TTFT (`10` samples):** Min `681.16 ms` | Avg `1790.11 ms` | p50 `1601.54 ms` | p95 `3649.83 ms` | Max `3649.83 ms`
+- **E2E (`10` samples):** Min `930.59 ms` | Avg `2119.45 ms` | p50 `1938.07 ms` | p95 `4058.23 ms` | Max `4058.23 ms`
+
+#### Gemini burst run (`Baseline 1 -> Burst 4 -> Recovery 1`, `4` requests/phase)
+
+```powershell
+.\caliper.exe run --provider gemini --model gemini-3.5-flash-lite --burst --requests 4 --max-tokens 128
+```
+
+| Phase (Concurrency) | Success | Peak in-flight | Duration (ms) | Req throughput | Completion throughput | TTFT Min / Avg / p50 / p95 / Max (ms) | E2E Min / Avg / p50 / p95 / Max (ms) | Tokens Total / Avg (Coverage) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (`1`) | `4/4` (`100.0%`) | `1` | `4403.14` | `0.91 req/s` | `112.65 tok/s` | `482.82 / 748.72 / 688.34 / 919.84 / 919.84` | `852.52 / 1100.78 / 1070.23 / 1240.45 / 1240.45` | `496 / 124.0` (`4/4`) |
+| Burst (`4`) | `4/4` (`100.0%`) | `4` | `2821.27` | `1.42 req/s` | `175.81 tok/s` | `1055.74 / 1557.35 / 1197.92 / 2439.77 / 2439.77` | `1364.99 / 1946.88 / 1655.72 / 2821.27 / 2821.27` | `496 / 124.0` (`4/4`) |
+| Recovery (`1`) | `4/4` (`100.0%`) | `1` | `8379.35` | `0.48 req/s` | `59.19 tok/s` | `481.73 / 1762.24 / 680.61 / 2951.34 / 2951.34` | `872.68 / 2094.84 / 1095.68 / 3228.76 / 3228.76` | `496 / 124.0` (`4/4`) |
+
+</details>
+
 ### Interpretation
 
 In this particular run:
 
 - Cerebras showed lower TTFT and E2E latency and higher request/completion throughput than Gemini at concurrency 1 under this prompt and token budget—this does **not** establish that Cerebras is universally faster across all workloads or models.
+- Cerebras concurrency-1 requests `1` and `3` show `TTFT == E2E` (`493.91 ms` and `525.61 ms`) because `gpt-oss-120b` consumes reasoning tokens within `max_completion_tokens=128` (`delta.reasoning` counts toward the token budget) and delivered its generated output and stream completion together within the same read window.
 - Gemini completed all requests (`3/3`) at both tested concurrency levels.
 - Cerebras encountered `HTTP 429` rate-limit errors on `2/3` requests at concurrency 2, indicating that the workload hit a provider-side requests-per-minute limit rather than establishing a model-capacity ceiling.
 
