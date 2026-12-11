@@ -10,18 +10,21 @@ import (
 
 // LatencyStats aggregates latency measurements using nearest-rank percentiles.
 type LatencyStats struct {
-	HasStats bool
-	Min      time.Duration
-	Average  time.Duration
-	P50      time.Duration
-	P95      time.Duration
-	Max      time.Duration
+	HasStats    bool
+	SampleCount int
+	Min         time.Duration
+	Average     time.Duration
+	P50         time.Duration
+	P95         time.Duration
+	P99         time.Duration
+	Max         time.Duration
 }
 
 // LevelSummary holds all aggregated measurements for a single concurrency phase.
 type LevelSummary struct {
 	PhaseName                    string
 	Concurrency                  int
+	PeakInFlight                 int
 	Duration                     time.Duration
 	TotalRequests                int
 	Attempted                    int
@@ -57,6 +60,7 @@ func Summarize(phase benchmark.PhaseResult) LevelSummary {
 	summary := LevelSummary{
 		PhaseName:     phase.Phase.Name,
 		Concurrency:   phase.Phase.Concurrency,
+		PeakInFlight:  phase.PeakInFlight,
 		Duration:      phase.Duration,
 		TotalRequests: len(phase.Results),
 		ITLAvailable:  false,
@@ -127,12 +131,14 @@ func computeLatencyStats(samples []time.Duration) LatencyStats {
 	}
 
 	return LatencyStats{
-		HasStats: true,
-		Min:      sorted[0],
-		Average:  total / time.Duration(len(sorted)),
-		P50:      nearestRankPercentile(sorted, 50),
-		P95:      nearestRankPercentile(sorted, 95),
-		Max:      sorted[len(sorted)-1],
+		HasStats:    true,
+		SampleCount: len(sorted),
+		Min:         sorted[0],
+		Average:     total / time.Duration(len(sorted)),
+		P50:         nearestRankPercentile(sorted, 50),
+		P95:         nearestRankPercentile(sorted, 95),
+		P99:         nearestRankPercentile(sorted, 99),
+		Max:         sorted[len(sorted)-1],
 	}
 }
 

@@ -12,8 +12,9 @@ import (
 
 func TestSummarizeAllSuccessWithUsageAndThroughput(t *testing.T) {
 	phase := benchmark.PhaseResult{
-		Phase:    benchmark.PhaseSpec{Name: "Concurrency: 4", Concurrency: 4, Requests: 4},
-		Duration: 200 * time.Millisecond, // Concurrent phase duration, NOT sum of latencies (400ms)
+		Phase:        benchmark.PhaseSpec{Name: "Concurrency: 4", Concurrency: 4, Requests: 4},
+		Duration:     200 * time.Millisecond, // Concurrent phase duration, NOT sum of latencies (400ms)
+		PeakInFlight: 4,
 		Results: []benchmark.RequestResult{
 			{TTFT: 10 * time.Millisecond, Latency: 80 * time.Millisecond, CompletionTokens: 20, HasCompletionTokens: true},
 			{TTFT: 30 * time.Millisecond, Latency: 120 * time.Millisecond, CompletionTokens: 40, HasCompletionTokens: true},
@@ -23,8 +24,8 @@ func TestSummarizeAllSuccessWithUsageAndThroughput(t *testing.T) {
 	}
 
 	s := Summarize(phase)
-	if s.TotalRequests != 4 || s.Attempted != 4 || s.Successful != 4 || s.Failed != 0 || s.Skipped != 0 {
-		t.Fatalf("counts mismatch: %+v", s)
+	if s.TotalRequests != 4 || s.Attempted != 4 || s.Successful != 4 || s.Failed != 0 || s.Skipped != 0 || s.PeakInFlight != 4 {
+		t.Fatalf("counts/peak mismatch: %+v", s)
 	}
 	if s.SuccessRate != 1.0 {
 		t.Fatalf("SuccessRate = %v, want 1.0", s.SuccessRate)
@@ -33,8 +34,8 @@ func TestSummarizeAllSuccessWithUsageAndThroughput(t *testing.T) {
 		t.Fatal("ITLAvailable = true, want false")
 	}
 
-	// Sorted TTFT: [10, 20, 30, 40]ms -> Min=10, Avg=25, P50=20, P95=40, Max=40
-	if !s.TTFT.HasStats || s.TTFT.Min != 10*time.Millisecond || s.TTFT.Average != 25*time.Millisecond || s.TTFT.P50 != 20*time.Millisecond || s.TTFT.P95 != 40*time.Millisecond || s.TTFT.Max != 40*time.Millisecond {
+	// Sorted TTFT: [10, 20, 30, 40]ms -> Min=10, Avg=25, P50=20, P95=40, P99=40, Max=40
+	if !s.TTFT.HasStats || s.TTFT.SampleCount != 4 || s.TTFT.Min != 10*time.Millisecond || s.TTFT.Average != 25*time.Millisecond || s.TTFT.P50 != 20*time.Millisecond || s.TTFT.P95 != 40*time.Millisecond || s.TTFT.P99 != 40*time.Millisecond || s.TTFT.Max != 40*time.Millisecond {
 		t.Fatalf("TTFT stats mismatch: %+v", s.TTFT)
 	}
 
